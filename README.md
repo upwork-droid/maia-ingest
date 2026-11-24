@@ -12,7 +12,7 @@ DATABASE_URL=postgresql://maia_ingest:...@host/maia ../.venv/bin/python -m maia_
 | --- | --- |
 | `maia_ingest/config.py` | where the inputs are (`MAIA_SOURCE`, default `~/Desktop/November 2026/EU_TPD_dashboard`), the platforms (rows), the embedding model, the columns that must never be loaded |
 | `maia_ingest/sources.py` | one reader per table: a source file → that table's rows, for everyone or a set of mep_ids |
-| `maia_ingest/platform_cards.py` | the LinkedIn card per MEP (what they post about, who engages incl. named people, tobacco on LinkedIn, top posts), from the dashboard's matched LinkedIn data; no AI calls |
+| `maia_ingest/platform_cards.py` | reads the platform cards the dashboard exports (`2_dashboard/output/chroma/platform_cards.jsonl`, by `export_platform_cards.py`, beside `member_cards.jsonl`): LinkedIn now, what they post about, who engages incl. named people, tobacco on LinkedIn, top posts |
 | `maia_ingest/embed.py` | `text-embedding-3-large` at 1,024 dims through a local cache (`MAIA_VECTOR_CACHE`), or a stub for tests (free) |
 | `maia_ingest/load.py` | checks first (no personal columns, every MEP known, unique keys), then every table for the scope replaced in one transaction; a record in `ingest_runs` |
 | `tests/test_ingest.py` | on a fresh local database: matches the sources, no duplicates on a rerun, one MEP's reload leaves others alone, the checks stop bad input, search works |
