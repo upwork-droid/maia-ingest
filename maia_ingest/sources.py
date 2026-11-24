@@ -1,0 +1,359 @@
+"""Readers: one per table, from EU_TPD_dashboard's finished outputs to that table's rows (a DataFrame with exactly the
+table's columns), for all MEPs (scope None) or a set of mep_ids. Everything links on mep_id."""
+import ast
+import glob
+import hashlib
+import json
+import re
+from functools import lru_cache
+
+import pandas as pd
+
+from .config import (CLUSTERING, COUNTRY, DASHBOARD_OUT, HOSTING_DATA, PLATFORMS, POST_FILES, PREPROCESSED, READ, SOCIAL,
+                     TAGS, TOBACCO, country_codes)
+
+
+def _in(scope, ids):
+    return ids.isin(scope) if scope is not None else pd.Series(True, index=ids.index)
+
+
+def _int(v):
+    try:
+        return int(float(v))
+    except (TypeError, ValueError):
+        return None
+
+
+def handle(url):
+    """One key per account, however the link was written (as 1_social_media/added_data.account_key)."""
+    v = str(url or "").strip().lower().rstrip("/")
+    if "profile.php" in v:
+        return re.sub(r"^(https?://)?(www\.|m\.|web\.)?", "", v)
+    v = re.sub(r"^(https?://)?(www\.|m\.|web\.|mobile\.)?", "", v.split("?")[0]).rstrip("/")
+    return v.rsplit("/", 1)[-1]
+
+
+@lru_cache(maxsize=1)
+def meps_csv():
+    d = pd.read_csv(HOSTING_DATA / "meps.csv", **READ)
+    d["mep"] = d["mep_id"].map(_int)
+    return d
+
+
+@lru_cache(maxsize=1)
+def slug_of():
+    """mep_id -> the comment analysis' member_id (e.g. dainius-zalimas-256807)."""
+    ids = pd.read_csv(PREPROCESSED / "member_index_normalised_processed.csv", usecols=["member_id"], **READ)["member_id"]
+    return {int(m.rsplit("-", 1)[1]): m for m in ids}
+
+
+@lru_cache(maxsize=1)
+def position_of():
+    """the dashboard's list position (m000) -> mep_id"""
+    d = meps_csv()
+    return dict(zip(d["member_id"], d["mep"]))
+
+
+@lru_cache(maxsize=1)
+def card_records():
+    out = []
+    with open(DASHBOARD_OUT / "chroma" / "member_cards.jsonl", encoding="utf-8") as fh:
+        for line in fh:
+            r = json.loads(line)
+            meta = r["metadata"] if isinstance(r["metadata"], dict) else ast.literal_eval(r["metadata"])
+            out.append((r["id"], r["document"], meta))
+    return out
+
+
+@lru_cache(maxsize=1)
+def people():
+    p = json.load(open(DASHBOARD_OUT / "people.json", encoding="utf-8"))
+    items = p.get("people", []) if isinstance(p, dict) else p
+    return [x for x in items if isinstance(x, dict) and _int(x.get("mep"))]
+
+
+# ---------------------------------------------------------------------------------------------------------------------------
+def member_states(scope=None):
+    facts = json.load(open(COUNTRY / "member_states.json", encoding="utf-8"))
+    local = json.load(open(COUNTRY / "local_facts.json", encoding="utf-8"))
+    rows = []
+    for code, doc in facts.items():
+        name = "European Union" if code == "EU" else local.get(code, {}).get("country", doc.get("country", code))
+        rows.append({"code": code, "name": name, "researched_on": doc.get("researched_on"),
+                     "facts": json.dumps({"researched": doc, "project": local.get(code, {})}, ensure_ascii=False)})
+    return pd.DataFrame(rows)
+
+
+def members(scope=None):
+    d = meps_csv()
+    d = d[_in(scope, d["mep"])]
+    codes = country_codes()
+    slugs = slug_of()
+    return pd.DataFrame({
+        "mep_id": d["mep"], "member_id": d["mep"].map(slugs), "name": d["name"],
+        "member_state": d["member_state"].map(codes), "national_party": d["national_party"], "ep_group": d["political_group"],
+        "leadership_post": d["leadership_post"].replace("", None), "leadership_level": d["leadership_level"].replace("", None),
+        "age": d["age"].map(_int), "gender": d["gender"].replace("", None),
+        "bio_summary": d["summary"].where(d["summary"] != "", d["background"]).replace("", None),
+        "tobacco_category": d["tobacco_category"].replace("", None), "photo_url": None})
+
+
+def member_accounts(scope=None):
+    sheet = pd.read_csv(SOCIAL / "All_MEPs" / "EU_Parliament_all_MEPs_enriched.csv", **READ)
+    sheet["mep"] = sheet["mep_id"].map(_int)
+    sheet = sheet[_in(scope, sheet["mep"])]
+    added_file = SOCIAL / "added" / "accounts.csv"
+    added = set()
+    if added_file.exists():
+        a = pd.read_csv(added_file, **READ)
+        added = {(p, handle(u)) for p, u in zip(a["platform"], a["url"])}
+    rows = []
+    for _, r in sheet.iterrows():
+        for p in PLATFORMS:
+            for rank, col in ((1, f"{p}_url"), (2, f"{p}_url_2")):
+                url = r.get(col, "")
+                if url:
+                    rows.append({"mep_id": r["mep"], "platform": p, "url": url, "rank": rank, "added": (p, handle(url)) in added})
+    return pd.DataFrame(rows, columns=["mep_id", "platform", "url", "rank", "added"]).drop_duplicates(["mep_id", "platform", "url"])
+
+
+def platform_stats(scope=None):
+    d = meps_csv()
+    d = d[_in(scope, d["mep"])]
+    rows = []
+    for _, r in d.iterrows():
+        for p in PLATFORMS:
+            for period, suffix, followers in (("all", "", r.get(f"{p}_followers")), ("first_3_months", "_period_1", None),
+                                             ("last_3_months", "_period_2", None)):
+                rows.append({"mep_id": r["mep"], "platform": p, "period": period, "followers": _int(followers),
+                             "posts": _int(r.get(f"{p}_posts{suffix}")), "reactions": _int(r.get(f"{p}_reactions{suffix}"))})
+    return pd.DataFrame(rows)
+
+
+def committees(scope=None):
+    d = meps_csv()
+    d = d[_in(scope, d["mep"])]
+    rows = []
+    for mep, text in zip(d["mep"], d["committees"]):
+        for part in [x.strip() for x in text.split(";") if x.strip()]:
+            m = re.match(r"^(.*?)\s*\((.*)\)$", part)
+            rows.append({"mep_id": mep, "committee": (m.group(1) if m else part).strip(),
+                         "role": (m.group(2).strip().lower() if m else None)})
+    return pd.DataFrame(rows, columns=["mep_id", "committee", "role"]).drop_duplicates(["mep_id", "committee"])
+
+
+def posts(scope=None, accounts=None):
+    accounts = member_accounts(None) if accounts is None else accounts
+    owner = {(p, handle(u)): m for p, u, m in zip(accounts["platform"], accounts["url"], accounts["mep_id"])}
+    frames = []
+    for p, name in POST_FILES.items():
+        path = SOCIAL / name
+        if not path.exists():
+            continue
+        d = pd.read_csv(path, usecols=lambda c: c in ("mep_id", "source_url", "post_id", "post_created_at_utc", "post_url",
+                                                      "reactions_total", "comments_total"), **READ)
+        own = d["mep_id"].map(_int) if "mep_id" in d else pd.Series(None, index=d.index)
+        by_account = [owner.get((p, handle(u))) for u in d["source_url"]]
+        mep = own.where(own.notna(), pd.Series(by_account, index=d.index))
+        frames.append(pd.DataFrame({"mep_id": mep, "platform": p, "post_id": d["post_id"], "account": d["source_url"],
+                                    "posted_at": pd.to_datetime(d["post_created_at_utc"], utc=True, errors="coerce"),
+                                    "url": d["post_url"], "reactions": d["reactions_total"].map(_int),
+                                    "comments": d["comments_total"].map(_int) if "comments_total" in d else None}))
+    out = pd.concat(frames, ignore_index=True)
+    out = out[out["mep_id"].notna() & (out["post_id"] != "")]
+    out["mep_id"] = out["mep_id"].astype(int)
+    out = out[_in(scope, out["mep_id"])]
+    return out.drop_duplicates(["platform", "post_id"])
+
+
+def weekly_activity(scope=None):
+    d = pd.read_csv(HOSTING_DATA / "weekly_activity.csv", **READ)
+    d["mep"] = d["member_id"].map(position_of())
+    d = d[d["mep"].notna() & _in(scope, d["mep"])]
+    return pd.DataFrame({"mep_id": d["mep"].astype(int), "platform": d["platform"].str.lower(), "week_start": d["week_start"],
+                         "posts": d["posts"].map(_int).fillna(0).astype(int),
+                         "reactions": d["reactions"].map(_int).fillna(0).astype(int)})
+
+
+def evidence(scope=None):
+    d = pd.read_csv(HOSTING_DATA / "evidence.csv", **READ)
+    d["mep"] = d["mep_id"].map(_int)
+    d = d[_in(scope, d["mep"])]
+    return pd.DataFrame({"evidence_id": d["id"], "mep_id": d["mep"], "kind": d["category"].replace("", "evidence"),
+                         "side": d["side"].str.replace("-aligned", "", regex=False).str.replace("tobacco-", "", regex=False),
+                         "strength": d["strength"], "evidence_type": d["evidence_type"],
+                         "happened_on": pd.to_datetime(d["date"], errors="coerce").dt.date, "document": d["document"],
+                         "source_url": d["source_url"], "seat_category": d["seat_category"], "card_id": d["id"]})
+
+
+def votes(scope=None):
+    v = pd.read_csv(TOBACCO / "4_votes" / "member_votes_12_countries.csv", **READ)
+    t = pd.read_csv(TOBACCO / "4_votes" / "tobacco_votes_10th_term.csv", **READ).set_index("id")
+    v["mep"] = v["member_id"].map(_int)
+    v = v[_in(scope, v["mep"]) & v["mep"].isin(set(meps_csv()["mep"]))]
+    title = t["procedure_title"].where(t["procedure_title"] != "", t["display_title"])
+    return pd.DataFrame({"vote_id": v["vote_id"], "mep_id": v["mep"],
+                         "file": v["vote_id"].map(title) + " — " + v["vote_id"].map(t["description"]),
+                         "voted_on": pd.to_datetime(v["vote_id"].map(t["timestamp"]), errors="coerce").dt.date,
+                         "position": v["position"].str.lower().str.replace("_", " ")})
+
+
+def screened(scope=None):
+    d = pd.read_csv(TOBACCO / "screen_meps.csv", **READ)
+    d["mep"] = d["mep id"].map(_int)
+    d = d[_in(scope, d["mep"])]
+    return pd.DataFrame({"mep_id": d["mep"], "tier": d["tier"], "score": pd.to_numeric(d["score"], errors="coerce"),
+                         "note": d["reviewer note"].replace("", None)}).drop_duplicates("mep_id")
+
+
+def earlier_term(scope=None):
+    d = pd.read_csv(TOBACCO / "record_extra.csv", **READ)
+    d["mep"] = d["mep id"].map(_int)
+    d = d[_in(scope, d["mep"]) & d["mep"].isin(set(meps_csv()["mep"]))].copy()
+    d["n"] = d.groupby("mep").cumcount() + 1
+    record = (d["date"] + ": " + d["signal"] + ", " + d["organisation"] + " (" + d["what"] + ")" +
+              d["capacity"].map(lambda c: f"; as {c}" if c else "") + d["leaning"].map(lambda c: f"; {c}" if c else ""))
+    return pd.DataFrame({"record_id": d["mep"].astype(str) + "-" + d["n"].astype(str), "mep_id": d["mep"], "record": record,
+                         "source_url": d["link"]})
+
+
+def edge_cases(scope=None):
+    path = COUNTRY / "edge_cases.csv"
+    cols = ["case_id", "mep_id", "applies_to", "match_terms", "note", "source_url", "checked_by", "checked_on", "status"]
+    if not path.exists():
+        return pd.DataFrame(columns=cols)
+    d = pd.read_csv(path, **READ)
+    d["mep_id"] = d["mep_id"].map(_int)
+    d = d[d["mep_id"].isna() | _in(scope, d["mep_id"])]
+    d["match_terms"] = d["match_terms"].map(lambda s: [x.strip() for x in s.split(";") if x.strip()])
+    d["checked_on"] = pd.to_datetime(d["checked_on"], errors="coerce").dt.date
+    d["status"] = d["status"].replace("", "active")
+    return d[cols]
+
+
+def _theme_cards():
+    """(mep_id, platform, label) -> card_id for the theme points on the member cards."""
+    return {(_int(m.get("mep_id")), str(m.get("platform", "")).lower(), m.get("theme")): cid
+            for cid, _, m in card_records() if m.get("category") == "comments_theme"}
+
+
+def themes(scope=None):
+    d = pd.read_csv(CLUSTERING / "clusters.csv", **READ)
+    d["mep"] = d["member_id"].map(lambda s: _int(s.rsplit("-", 1)[1]))
+    d = d[_in(scope, d["mep"])]
+    cards = _theme_cards()
+    return pd.DataFrame({
+        "theme_key": d["mep"].astype(str) + ":" + d["platform"] + ":" + d["cluster_id"], "mep_id": d["mep"],
+        "platform": d["platform"], "cluster_id": d["cluster_id"], "label": d["label"], "description": d["description"],
+        "stance": d["stance"], "share": pd.to_numeric(d["share"], errors="coerce"), "comments": d["comments"].map(_int),
+        "cohesion": pd.to_numeric(d["cohesion"], errors="coerce"), "example": d["example"],
+        "card_id": [cards.get((m, p, l)) for m, p, l in zip(d["mep"], d["platform"], d["label"])]})
+
+
+def member_summaries(scope=None):
+    d = pd.read_csv(CLUSTERING / "member_analysis.csv", **READ)
+    d["mep"] = d["member_id"].map(lambda s: _int(s.rsplit("-", 1)[1]))
+    d = d[_in(scope, d["mep"])]
+    mood = {_int(m.get("mep_id")): {k: float(m.get(f"pct_{k}") or 0) for k in ("supportive", "mixed", "neutral", "critical")}
+            for _, _, m in card_records() if m.get("category") == "comments_overview"}
+    return pd.DataFrame({"mep_id": d["mep"], "posts_about": d["posts_about"], "loved_for": d["loved_for"],
+                         "criticised_for": d["criticised_for"], "caveats": d["caveats"],
+                         "mood": [json.dumps(mood.get(m)) if mood.get(m) else None for m in d["mep"]]})
+
+
+KINDS = {"profile": "profile", "comments_overview": "overview", "comments_posts_about": "posts_about",
+         "comments_loved_for": "loved_for", "comments_criticised_for": "criticised_for", "comments_platform": "platform",
+         "comments_theme": "theme", "evidence": "evidence", "plenary": "plenary"}
+CARD_META_DROP = ("member_id", "name_en", "political_group", "national_party", "member_state", "facebook", "instagram", "x",
+                  "linkedin", "section", "category", "age", "committees", "mep_id")
+
+
+def cards(scope=None):
+    theme_key = {}
+    t = pd.read_csv(CLUSTERING / "clusters.csv", usecols=["member_id", "platform", "cluster_id", "label"], **READ)
+    for slug, p, cid, label in zip(t["member_id"], t["platform"], t["cluster_id"], t["label"]):
+        mep = _int(slug.rsplit("-", 1)[1])
+        theme_key[(mep, p, label)] = f"{mep}:{p}:{cid}"
+    rows = []
+    for cid, doc, m in card_records():
+        mep = _int(m.get("mep_id"))
+        if scope is not None and mep not in scope:
+            continue
+        platform = str(m.get("platform", "")).lower() or None
+        rows.append({"card_id": cid, "mep_id": mep, "kind": KINDS.get(m.get("category"), m.get("category")), "platform": platform,
+                     "theme_key": theme_key.get((mep, platform, m.get("theme"))) if m.get("category") == "comments_theme" else None,
+                     "text": doc, "meta": json.dumps({k: v for k, v in m.items() if k not in CARD_META_DROP}, ensure_ascii=False)})
+    return pd.DataFrame(rows)
+
+
+def platform_posts(scope=None):
+    d = pd.read_csv(SOCIAL / "LI_translated_comments" / "linkedin_posts_translated.csv", **READ)
+    d["mep"] = d["mep_id"].map(_int)
+    d = d[d["mep"].notna() & _in(scope, d["mep"]) & (d["text_en"].str.strip() != "")]
+    return pd.DataFrame({"mep_id": d["mep"].astype(int), "platform": "linkedin", "post_id": d["post_id"],
+                         "posted_at": pd.to_datetime(d["post_created_at_utc"], utc=True, errors="coerce"), "url": d["post_url"],
+                         "text_en": d["text_en"], "text_original": d["text_original"].replace("", None),
+                         "comments": d["comments"].map(_int)}).drop_duplicates(["platform", "post_id"])
+
+
+def linkedin_audience(scope=None):
+    rows = []
+    for p in people():
+        la, mep = p.get("la"), _int(p.get("mep"))
+        if not la or (scope is not None and mep not in scope):
+            continue
+        keep = {k: la.get(k) for k in ("n", "r", "c", "pe", "og", "sg", "in", "org", "top", "cmt", "inf", "meps", "tob", "lim")}
+        rows.append({"mep_id": mep, "account": p.get("liu"), "summary": json.dumps(keep, ensure_ascii=False)})
+    return pd.DataFrame(rows, columns=["mep_id", "account", "summary"])
+
+
+# ---------------------------------------------------------------------------------------------------------------------------
+def comment_key(original, english):
+    """The tags' key (5_member_analysis/audit/comment_tags.comment_key)."""
+    return hashlib.sha256(f"{original}\x1f{english}".encode("utf-8")).hexdigest()[:24]
+
+
+def _tags(platform, keys):
+    """kind and stance for these comment keys, read in chunks from the platform's tag file (no full load)."""
+    path = TAGS / f"{platform}.csv"
+    if not path.exists() or not keys:
+        return {}
+    found = {}
+    for chunk in pd.read_csv(path, usecols=["key", "kind", "stance"], chunksize=500_000, dtype=str, keep_default_na=False):
+        hit = chunk[chunk["key"].isin(keys)]
+        found.update({k: (kd, st) for k, kd, st in zip(hit["key"], hit["kind"], hit["stance"])})
+        if len(found) == len(keys):
+            break
+    return found
+
+
+def comments(scope=None):
+    """Every kept comment (analysis_eligible) of the MEPs in scope, with its theme and its tags. Never commenter names."""
+    slugs = slug_of()
+    meps = sorted(scope) if scope is not None else sorted(slugs)
+    frames = []
+    for mep in meps:
+        path = CLUSTERING / "members" / f"{slugs.get(mep)}_comments.csv"
+        if mep not in slugs or not path.exists():
+            continue
+        d = pd.read_csv(path, usecols=["platform", "post_id", "post_created_at_utc", "comment_created_at_utc", "text_original",
+                                       "text_en", "likes", "repeat_copies", "analysis_eligible", "cluster_id"], **READ)
+        d = d[d["analysis_eligible"] == "True"]
+        posted = pd.to_datetime(d["post_created_at_utc"], utc=True, errors="coerce")
+        commented = pd.to_datetime(d["comment_created_at_utc"], utc=True, errors="coerce")
+        frames.append(pd.DataFrame({
+            "comment_key": [comment_key(o, e) for o, e in zip(d["text_original"], d["text_en"])], "mep_id": mep,
+            "platform": d["platform"], "post_id": d["post_id"].replace("", None), "posted_at": posted,
+            "commented_at": commented.where(commented.notna(), posted), "likes": d["likes"].map(_int),
+            "repeat_copies": d["repeat_copies"].map(_int),
+            "theme_key": [f"{mep}:{p}:{c}" if c else None for p, c in zip(d["platform"], d["cluster_id"])],
+            "text_en": d["text_en"], "text_original": d["text_original"].replace("", None)}))
+    out = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(
+        columns=["comment_key", "mep_id", "platform", "post_id", "posted_at", "commented_at", "likes", "repeat_copies",
+                 "theme_key", "text_en", "text_original"])
+    out = out.drop_duplicates(["mep_id", "platform", "comment_key"])   # the same text twice under one MEP: one row
+    for platform, part in out.groupby("platform", sort=False):
+        tags = _tags(platform, set(part["comment_key"]))
+        out.loc[part.index, "kind"] = [tags.get(k, ("", ""))[0] or None for k in part["comment_key"]]
+        out.loc[part.index, "stance"] = [tags.get(k, ("", ""))[1] or None for k in part["comment_key"]]
+    return out
