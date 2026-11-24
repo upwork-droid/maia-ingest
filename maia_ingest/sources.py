@@ -137,9 +137,16 @@ def committees(scope=None):
     for mep, text in zip(d["mep"], d["committees"]):
         for part in [x.strip() for x in text.split(";") if x.strip()]:
             m = re.match(r"^(.*?)\s*\((.*)\)$", part)
-            rows.append({"mep_id": mep, "committee": (m.group(1) if m else part).strip(),
-                         "role": (m.group(2).strip().lower() if m else None)})
-    return pd.DataFrame(rows, columns=["mep_id", "committee", "role"]).drop_duplicates(["mep_id", "committee"])
+            code = (m.group(1) if m else part).strip()
+            rows.append({"mep_id": mep, "committee": code, "role": (m.group(2).strip().lower() if m else None),
+                         "name": committee_names().get(code)})
+    return pd.DataFrame(rows, columns=["mep_id", "committee", "role", "name"]).drop_duplicates(["mep_id", "committee"])
+
+
+@lru_cache(maxsize=1)
+def committee_names():
+    """Committee code -> English name ("AFET" -> "Foreign Affairs"), as the dashboard shows them (people.json 'cm')."""
+    return {c["ab"]: c["en"] for p in people() for c in p.get("cm") or [] if c.get("ab") and c.get("en")}
 
 
 def posts(scope=None, accounts=None):
