@@ -47,8 +47,7 @@ MANY_ROWS = 200_000          # more missing vectors than this in a table: its ve
 PRICE_BATCH, PRICE_STANDARD = 0.065, 0.13   # USD per 1M tokens, text-embedding-3-large (Batch API = half)
 # table -> its text column. Every row whose vector is missing is filled; rows are matched to their text by md5(text)
 TABLES = {"cards": "text", "platform_cards": "text", "platform_posts": "text_en", "comments": "text_en"}
-BIG = {"comments": ("comments_meaning", "CREATE INDEX comments_meaning ON comments USING hnsw "
-                                        "((binary_quantize(embedding)::bit(1024)) bit_hamming_ops)")}   # (005_comments.sql)
+# (a big table's secondary indexes are dropped and rebuilt by apply, from their own definitions)
 
 
 def encoder():
@@ -88,6 +87,7 @@ class Cache:
 
     def __init__(self, path=VECTOR_CACHE):
         path.parent.mkdir(parents=True, exist_ok=True)
+        self.path = path
         self.db = sqlite3.connect(path, timeout=120)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("CREATE TABLE IF NOT EXISTS vectors (key TEXT PRIMARY KEY, v BLOB NOT NULL)")
@@ -379,43 +379,66 @@ def halfvec_binary(v16_le):
     return struct.pack(">hh", EMBED_DIMS, 0) + np.frombuffer(v16_le, dtype="<f2").astype(">f2").tobytes()
 
 
-def apply(url, work, cache, say=print, chunk=100_000):
-    """Every missing vector whose text is in the cache, written into its rows (binary COPY into a temporary table, then one UPDATE
-    per chunk through a temporary md5 index). The comments' vector index is dropped first and rebuilt once at the end."""
+def apply(url, work, cache, say=print, group=25):
+    """Every missing vector whose text is in the cache, written into its rows. The cache is read ONCE, in its own order (one
+    sequential pass over the file, joined to the work list in SQLite), into a staging table in Postgres by binary COPY; each table
+    is then filled by a join on md5(text), the big ones `group` MEPs at a time. A table with more than MANY_ROWS rows to fill has
+    its secondary indexes (all but its key) dropped first and rebuilt once at the end, from their own definitions: keeping them
+    would update every index row by row. (Was: each table read every cached vector in random order, 4 x 12M random reads of a
+    50 GB file, and only the vector index was dropped: days instead of hours, 26 Nov.)"""
+    work.db.execute("CREATE INDEX IF NOT EXISTS texts_ckey ON texts (ckey)")
+    work.db.commit()
     with psycopg.connect(url, autocommit=True) as conn:
+        for (name,) in conn.execute("SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND indexname LIKE '\\_md5\\_%'").fetchall():
+            conn.execute(f'DROP INDEX IF EXISTS "{name}"')   # left by the old apply
+        missing = {t: conn.execute(f"SELECT count(*) FROM {t} WHERE embedding IS NULL").fetchone()[0] for t in TABLES}
+        if not any(missing.values()):
+            say("  every row has its vector")
+            return
+        say("  the cached vectors into a staging table (one pass over the cache) ...")
+        conn.execute("DROP TABLE IF EXISTS _vectors")
+        conn.execute(f"CREATE UNLOGGED TABLE _vectors (h text, v halfvec({EMBED_DIMS}))")
+        src = sqlite3.connect(cache.path, timeout=120)
+        src.execute("ATTACH DATABASE ? AS w", (str(work.folder / "work.sqlite"),))
+        n, t0 = 0, time.time()
+        with conn.cursor().copy("COPY _vectors (h, v) FROM STDIN WITH (FORMAT BINARY)") as cp:
+            cp.set_types(["text", "bytea"])   # the bytes ARE pgvector's binary halfvec (halfvec_binary)
+            # CROSS JOIN keeps the cache as the outer loop: read in its own order, the work list looked up by its ckey index
+            for h, v in src.execute("SELECT t.h, c.v FROM vectors c CROSS JOIN w.texts t ON t.ckey = c.key "
+                                    "WHERE t.status IN ('done', 'cached')"):
+                cp.write_row((h, halfvec_binary(v)))
+                n += 1
+                if n % 1_000_000 == 0:
+                    say(f"    {n:,} vectors staged · {(time.time() - t0) / 60:.0f} min")
+        src.close()
+        say(f"  {n:,} vectors staged; indexing them ...")
+        conn.execute("CREATE INDEX _vectors_h ON _vectors (h)")
+        conn.execute("ANALYZE _vectors")
+        conn.execute("SET maintenance_work_mem = '1GB'")   # each index build; the local container has 2 GB of shared memory
         for table, col in TABLES.items():
-            missing = conn.execute(f"SELECT count(*) FROM {table} WHERE embedding IS NULL").fetchone()[0]
-            if not missing:
+            if not missing[table]:
                 continue
-            many = missing > MANY_ROWS
-            if many and table in BIG:
-                conn.execute(f"DROP INDEX IF EXISTS {BIG[table][0]}")
-            conn.execute(f"CREATE INDEX IF NOT EXISTS _md5_{table} ON {table} (md5({col})) WHERE embedding IS NULL")
-            written, last = 0, ""
-            while True:
-                rows = work.db.execute("SELECT h, ckey FROM texts WHERE status IN ('done', 'cached') AND h > ? ORDER BY h LIMIT ?",
-                                       (last, chunk)).fetchall()
-                if not rows:
-                    break
-                last = rows[-1][0]
-                vecs = cache.get([k for _, k in rows])
-                with conn.transaction():
-                    conn.execute("CREATE TEMP TABLE _v (h text, v halfvec(%d)) ON COMMIT DROP" % EMBED_DIMS)
-                    with conn.cursor().copy("COPY _v (h, v) FROM STDIN WITH (FORMAT BINARY)") as cp:
-                        cp.set_types(["text", "bytea"])   # the bytes ARE pgvector's binary halfvec (halfvec_binary)
-                        for h, k in rows:
-                            if k in vecs:
-                                cp.write_row((h, halfvec_binary(vecs[k])))
-                    written += conn.execute(f"UPDATE {table} t SET embedding = _v.v FROM _v WHERE md5(t.{col}) = _v.h "
-                                            f"AND t.embedding IS NULL").rowcount
-            conn.execute(f"DROP INDEX IF EXISTS _md5_{table}")
-            if many and table in BIG:
-                say(f"  {table}: rebuilding its vector index (once, for all rows)…")
-                conn.execute("SET maintenance_work_mem = '2GB'")
-                conn.execute(BIG[table][1].replace("CREATE INDEX", "CREATE INDEX IF NOT EXISTS"))
+            rebuild = []
+            if missing[table] > MANY_ROWS:
+                rebuild = conn.execute(
+                    "SELECT i.indexname, i.indexdef FROM pg_indexes i WHERE i.schemaname = 'public' AND i.tablename = %s "
+                    "AND NOT EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conname = i.indexname)", (table,)).fetchall()
+                for name, _ in rebuild:
+                    conn.execute(f'DROP INDEX IF EXISTS "{name}"')
+            meps = [r[0] for r in conn.execute(f"SELECT DISTINCT mep_id FROM {table} WHERE embedding IS NULL ORDER BY 1")]
+            written, t0 = 0, time.time()
+            for i in range(0, len(meps), group):
+                written += conn.execute(f"UPDATE {table} t SET embedding = v.v FROM _vectors v WHERE t.mep_id = ANY(%s) "
+                                        f"AND t.embedding IS NULL AND md5(t.{col}) = v.h", (meps[i:i + group],)).rowcount
+                if rebuild and (i // group) % 5 == 4:
+                    say(f"    {table}: {written:,} of {missing[table]:,} · {(time.time() - t0) / 60:.0f} min")
+            for name, definition in rebuild:
+                say(f"  {table}: rebuilding {name} ...")
+                conn.execute(definition)
+            conn.execute(f"VACUUM (ANALYZE) {table}")
             left = conn.execute(f"SELECT count(*) FROM {table} WHERE embedding IS NULL").fetchone()[0]
             say(f"  {table:15} {written:>12,} rows got their vector" + (f"; {left:,} still without one" if left else ""))
-        conn.execute("ANALYZE")
+        conn.execute("DROP TABLE _vectors")
 
 
 def main():
