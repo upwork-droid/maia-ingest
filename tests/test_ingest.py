@@ -105,3 +105,15 @@ def test_search_by_meaning_and_by_words(db):
         assert near == BUGALHO, "a comment's own vector finds it first"
         word = conn.execute("SELECT text_en FROM comments WHERE mep_id = %s LIMIT 1", (BUGALHO,)).fetchone()[0].split()[0]
         assert conn.execute("SELECT count(*) FROM comments WHERE tsv @@ plainto_tsquery('english', %s)", (word,)).fetchone()[0] >= 0
+
+
+def test_evidence_needs_its_card():
+    """An evidence record whose card id isn't in member_cards.jsonl (a stale evidence.csv, 26 Nov) stops the load: the API skips
+    evidence already shown as a card by that id, so a mismatch sent the same evidence to the answer twice."""
+    from maia_ingest import sources as S
+    ev = S.evidence(None)
+    load.check({"evidence": ev}, None)   # today's files: every record has its card
+    stale = ev.copy()
+    stale.loc[stale.index[0], "card_id"] = "m101-evidence1"
+    with pytest.raises(load.CheckFailed, match="without their card"):
+        load.check({"evidence": stale}, None)

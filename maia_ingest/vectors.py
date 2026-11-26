@@ -6,6 +6,9 @@ into the local cache (~/.cache/maia/vectors.sqlite, the one the loader uses), an
   python -m maia_ingest.vectors plan                 what is missing, how many tokens, what it costs; free, writes nothing to OpenAI
   python -m maia_ingest.vectors run --yes-cost       submit, wait, download, write; stop any time (Ctrl-C), run again to carry on
   python -m maia_ingest.vectors apply                write the vectors already in the cache into the tables (run does this at the end)
+  python -m maia_ingest.vectors direct --yes-cost    the texts not sent yet through the NORMAL embeddings API instead (twice the
+                                                     price, but at once: DIRECT_TPM tokens a minute); stop `run` first, then run it
+                                                     again afterwards to collect the batches still at OpenAI and write everything
 
 How: each DISTINCT text is embedded once (a comment repeated 300 times is paid once); a text longer than the model takes is cut
 to MAX_TOKENS first (a handful of very long comments). Requests of up to REQUEST_INPUTS texts go into batch files of up to
@@ -36,8 +39,10 @@ MAX_TOKENS = 8000            # the model takes 8,191 tokens per text
 REQUEST_INPUTS = 100         # texts per request (the API takes up to 2,048)
 REQUEST_TOKENS = 200_000     # and at most this many tokens per request (the API's limit is 300,000)
 BATCH_TEXTS = 50_000         # texts per batch file (its download is ~280 MB)
-MAX_IN_FLIGHT = 4            # batches waiting at once
+MAX_IN_FLIGHT = 4            # batches waiting at once (--max-in-flight); lowered by itself when OpenAI's queue limit is reached
 POLL_SECONDS = 60
+DIRECT_TPM = 6_000_000       # direct: tokens a minute, under the account's limit (x-ratelimit-limit-tokens: 10M on researchtoolpro)
+DIRECT_PARALLEL = 16         # direct: requests at once
 MANY_ROWS = 200_000          # more missing vectors than this in a table: its vector index is dropped and built once at the end
 PRICE_BATCH, PRICE_STANDARD = 0.065, 0.13   # USD per 1M tokens, text-embedding-3-large (Batch API = half)
 # table -> its text column. Every row whose vector is missing is filled; rows are matched to their text by md5(text)
@@ -63,7 +68,10 @@ class Work:
     def __init__(self, folder):
         folder.mkdir(parents=True, exist_ok=True)
         self.folder = folder
-        self.db = sqlite3.connect(folder / "work.sqlite")
+        # WAL: someone reading the list (a progress check) never blocks the run's writes; a write waits up to 2 min, not 5 s (a
+        # long count over 12M rows made `direct` stop with "database is locked", 26 Nov)
+        self.db = sqlite3.connect(folder / "work.sqlite", timeout=120)
+        self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS texts (h TEXT PRIMARY KEY, ckey TEXT, body TEXT, tokens INTEGER, status TEXT DEFAULT 'todo', batch TEXT);
             CREATE INDEX IF NOT EXISTS texts_status ON texts (status);
@@ -80,7 +88,8 @@ class Cache:
 
     def __init__(self, path=VECTOR_CACHE):
         path.parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(path)
+        self.db = sqlite3.connect(path, timeout=120)
+        self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("CREATE TABLE IF NOT EXISTS vectors (key TEXT PRIMARY KEY, v BLOB NOT NULL)")
 
     def has(self, keys):
@@ -194,13 +203,22 @@ def submit(client, work):
     return b.id
 
 
+def queue_full(batch_or_error):
+    """OpenAI refused a batch because too many tokens are already waiting (the account's Batch queue limit), not a real failure."""
+    errors = getattr(getattr(batch_or_error, "errors", None), "data", None) or []
+    text = " ".join(f"{getattr(e, 'code', '')} {getattr(e, 'message', '')}" for e in errors) or str(batch_or_error)
+    return "token_limit" in text or ("enqueued" in text.lower() and "limit" in text.lower())
+
+
 def collect(client, work, cache, batch_id):
-    """A finished batch: its vectors into the cache, its texts done; failed requests back on the list. -> (texts done, back)."""
+    """A finished batch: its vectors into the cache, its texts done; failed requests back on the list. -> (texts done, back),
+    None while it runs, or "queue full" when OpenAI refused it for the queue limit (its texts back on the list)."""
     b = client.batches.retrieve(batch_id)
     if b.status in ("validating", "in_progress", "finalizing", "cancelling"):
         return None
     done = back = 0
-    if b.status == "completed" and b.output_file_id:
+    # a cancelled or expired batch keeps what it finished (and OpenAI bills that part): kept too, never sent again
+    if b.status in ("completed", "cancelled", "expired") and b.output_file_id:
         for line in client.files.content(b.output_file_id).text.splitlines():
             r = json.loads(line)
             hashes = json.loads(work.db.execute("SELECT hashes FROM requests WHERE custom_id = ?", (r["custom_id"],)).fetchone()[0])
@@ -222,21 +240,36 @@ def collect(client, work, cache, batch_id):
     back += left
     work.db.execute("UPDATE batches SET status = ? WHERE id = ?", (b.status, batch_id))
     work.db.commit()
+    if b.status == "failed" and queue_full(b):   # refused at the door, not run (nothing paid): its texts are back on the list
+        return "queue full"
     return done, back
 
 
 def run(url, client, work, cache, say=print, max_in_flight=MAX_IN_FLIGHT, poll=POLL_SECONDS):
     """Keeps up to max_in_flight batches at OpenAI until every text is done, then writes the vectors into the tables."""
-    started = time.time()
+    started, cap = time.time(), max_in_flight
     while True:
         flying = [r[0] for r in work.db.execute("SELECT id FROM batches WHERE status = 'sent'")]
+        full = False
         for bid in flying:
             got = collect(client, work, cache, bid)
-            if got is not None:
+            if got == "queue full":
+                full = True
+            elif got is not None:
                 say(f"  batch {bid}: {got[0]:,} vectors" + (f", {got[1]:,} back on the list" if got[1] else ""))
         flying = [r[0] for r in work.db.execute("SELECT id FROM batches WHERE status = 'sent'")]
-        while len(flying) < max_in_flight:
-            bid = submit(client, work)
+        if full and flying and len(flying) < cap:
+            cap = len(flying)   # what fits in the queue: held from here on (a refused batch costs nothing, but is a wasted upload)
+            say(f"  OpenAI's batch queue is full: {cap} batches at once from now on")
+        while len(flying) < cap:
+            try:
+                bid = submit(client, work)
+            except Exception as e:   # noqa: BLE001 - a refusal at create time; a billing or key problem still stops the run
+                if not (queue_full(e) and flying):
+                    raise
+                cap = len(flying)
+                say(f"  OpenAI's batch queue is full: {cap} batches at once from now on")
+                break
             if not bid:
                 break
             flying.append(bid)
@@ -248,6 +281,96 @@ def run(url, client, work, cache, say=print, max_in_flight=MAX_IN_FLIGHT, poll=P
         say(f"  {done:,} done · {todo:,} to send · {len(flying)} batches at OpenAI · {(time.time() - started) / 60:.0f} min", )
         time.sleep(poll)
     apply(url, work, cache, say)
+
+
+# ---------------------------------------------------------------- direct: the normal API, when the Batch API is too slow
+def take_back_batches(client, work, cache, say=print, poll=15):
+    """The batches still at OpenAI, cancelled: what each already finished goes into the cache, the rest back on the list (for
+    direct). Cancelling takes OpenAI a few minutes per batch."""
+    flying = [r[0] for r in work.db.execute("SELECT id FROM batches WHERE status = 'sent'")]
+    for bid in flying:
+        try:
+            client.batches.cancel(bid)
+        except Exception as e:   # noqa: BLE001 - finished meanwhile: collected below as it is
+            say(f"  {bid}: not cancelled ({type(e).__name__}); collected as it is")
+    while flying:
+        for bid in list(flying):
+            got = collect(client, work, cache, bid)
+            if got is not None:
+                flying.remove(bid)
+                say(f"  batch {bid} taken back: {got[0]:,} vectors kept, {got[1]:,} texts back on the list" if isinstance(got, tuple)
+                    else f"  batch {bid} taken back")
+        if flying:
+            time.sleep(poll)
+
+
+def direct(client, work, cache, say=print, tpm=DIRECT_TPM, parallel=DIRECT_PARALLEL, chunk=20_000):
+    """Every text still 'todo' through the normal embeddings API (twice the Batch price, answered at once), at most `tpm` tokens a
+    minute. Same requests, cache and work list as the batches: a text is claimed ('direct') before it is sent and 'done' once its
+    vector is in the cache, so nothing is paid twice, and a stopped run carries on where it was. Texts in batches still at OpenAI
+    are left to `run`. -> (texts done, tokens)."""
+    import collections
+    import concurrent.futures as cf
+    # claimed by a run that was stopped: those whose vector came back before it stopped are done (never paid twice), the rest todo
+    claimed = work.db.execute("SELECT h, ckey FROM texts WHERE status = 'direct'").fetchall()
+    have = cache.has([k for _, k in claimed])
+    work.db.executemany("UPDATE texts SET status = 'done', body = NULL WHERE h = ?", [(h,) for h, k in claimed if k in have])
+    work.db.execute("UPDATE texts SET status = 'todo' WHERE status = 'direct'")
+    work.db.commit()
+    if claimed:
+        say(f"  direct: {len(claimed):,} texts were being sent when the last run stopped: {len(have):,} already back (kept), "
+            f"{len(claimed) - len(have):,} to send again")
+    sent_at = collections.deque()   # (time, tokens) of the last minute's requests
+    n_done = n_tok = 0
+    started = time.time()
+
+    def embed(req):
+        r = client.embeddings.create(model=EMBED_MODEL, input=[b for _, _, b, _ in req], dimensions=EMBED_DIMS, encoding_format="base64")
+        return req, r
+
+    with cf.ThreadPoolExecutor(parallel) as pool:
+        while True:
+            rows = work.db.execute("SELECT h, ckey, body, tokens FROM texts WHERE status = 'todo' LIMIT ?", (chunk,)).fetchall()
+            if not rows:
+                break
+            work.db.executemany("UPDATE texts SET status = 'direct' WHERE h = ?", [(r[0],) for r in rows])
+            work.db.commit()
+            requests, req, toks = [], [], 0
+            for row in rows:
+                if req and (len(req) >= REQUEST_INPUTS or toks + row[3] > REQUEST_TOKENS):
+                    requests.append(req)
+                    req, toks = [], 0
+                req.append(row)
+                toks += row[3]
+            if req:
+                requests.append(req)
+            futures = []
+            for req in requests:
+                need = sum(r[3] for r in req)
+                while True:   # the minute's budget: wait until this request fits
+                    now = time.time()
+                    while sent_at and sent_at[0][0] < now - 60:
+                        sent_at.popleft()
+                    if sum(t for _, t in sent_at) + need <= tpm:
+                        break
+                    time.sleep(0.2)
+                sent_at.append((time.time(), need))
+                futures.append(pool.submit(embed, req))
+            for f in cf.as_completed(futures):
+                req, r = f.result()   # the client retries rate limits and errors itself (max_retries); anything else stops the run
+                vecs = []
+                for d in r.data:
+                    v = np.frombuffer(base64.b64decode(d.embedding), dtype="<f4").astype("<f2")
+                    vecs.append((req[d.index][1], v.tobytes()))
+                cache.put(vecs)
+                work.db.executemany("UPDATE texts SET status = 'done', body = NULL WHERE h = ?", [(x[0],) for x in req])
+                work.db.commit()
+                n_done += len(req)
+                n_tok += sum(x[3] for x in req)
+            left = work.count("todo")[0]
+            say(f"  direct: {n_done:,} texts ({n_tok / 1e6:,.1f}M tokens, ${n_tok / 1e6 * PRICE_STANDARD:,.2f}) · {left:,} to go · "
+                f"{(time.time() - started) / 60:.0f} min")
+    return n_done, n_tok
 
 
 # ---------------------------------------------------------------- apply: the cached vectors into the tables
@@ -298,14 +421,36 @@ def apply(url, work, cache, say=print, chunk=100_000):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter,
                                  epilog=__doc__.split("\n", 2)[2])
-    ap.add_argument("action", choices=["plan", "run", "apply"])
+    ap.add_argument("action", choices=["plan", "run", "apply", "direct"])
     ap.add_argument("--yes-cost", action="store_true", help="run: go on after the cost is shown")
     ap.add_argument("--max-in-flight", type=int, default=MAX_IN_FLIGHT)
+    ap.add_argument("--tpm", type=int, default=DIRECT_TPM, help="direct: tokens a minute")
+    ap.add_argument("--parallel", type=int, default=DIRECT_PARALLEL, help="direct: requests at once")
+    ap.add_argument("--take-batches", action="store_true", help="direct: first cancel the batches still at OpenAI and send their texts too")
     a = ap.parse_args()
     url = os.getenv("DATABASE_URL") or sys.exit("set DATABASE_URL (the database owner's connection)")
     work, cache = Work(run_folder(url)), Cache()
     if a.action == "apply":
         apply(url, work, cache)
+        return
+    if a.action == "direct":   # the work list is already planned: not scanned again (12M rows)
+        todo_n, todo_t = work.count("todo")
+        if a.take_batches:   # at most: what the cancelled batches already finished is kept, not sent again
+            sent_n, sent_t = work.count("sent")
+            todo_n, todo_t = todo_n + sent_n, todo_t + sent_t
+        print(f"direct: {todo_n:,} texts, {todo_t / 1e6:,.1f}M tokens through the normal API: ${todo_t / 1e6 * PRICE_STANDARD:,.2f} "
+              f"(${todo_t / 1e6 * PRICE_BATCH:,.2f} through the Batch API); at {a.tpm / 1e6:g}M tokens a minute ~{todo_t / a.tpm:.0f} min")
+        if todo_n and not a.yes_cost:
+            sys.exit("add --yes-cost to send them")
+        from openai import OpenAI
+        client = OpenAI(max_retries=8)
+        if a.take_batches:
+            take_back_batches(client, work, cache)
+        direct(client, work, cache, tpm=a.tpm, parallel=a.parallel)
+        if work.count("sent")[0]:
+            print("direct: done. Now `run` again: it collects the batches still at OpenAI, then writes every vector into the tables.")
+        else:
+            apply(url, work, cache)
         return
     todo_n, todo_t = plan(url, work, cache)
     if a.action == "plan":

@@ -143,3 +143,146 @@ def test_vector_run(db, tmp_path, monkeypatch):
     assert todo2 == 0 and work2.count("cached")[0] > 0
     V.run(db, Client(), work2, cache, say=lambda *_: None, poll=0)
     assert missing(db)["comments"] == 0
+
+
+class QueueLimited(Client):
+    """OpenAI with a Batch queue of LIMIT batches: one created while LIMIT are still open is refused (status failed,
+    token_limit_exceeded), as the real API does when too many tokens are waiting."""
+    LIMIT = 2
+
+    def __init__(self):
+        super().__init__()
+        self.open, self.refused = set(), set()
+        self.batches = SimpleNamespace(create=self.create, retrieve=self.retrieve)
+
+    def create(self, **kw):
+        b = self.fake.create(**kw)
+        (self.refused if len(self.open) >= self.LIMIT else self.open).add(b.id)
+        return b
+
+    def retrieve(self, bid):
+        if bid in self.refused:
+            err = SimpleNamespace(code="token_limit_exceeded", message="Enqueued token limit reached for text-embedding-3-large")
+            return SimpleNamespace(status="failed", output_file_id=None, errors=SimpleNamespace(data=[err]))
+        b = self.fake.retrieve(bid)
+        if b.status != "in_progress":
+            self.open.discard(bid)
+        return b
+
+
+def test_queue_limit_lowers_the_cap(db, tmp_path, monkeypatch):
+    """Started with more batches at once than the queue takes: the refused ones come back on the list and the run holds at what
+    fits; every vector still arrives, each text paid once."""
+    monkeypatch.setattr(V, "BATCH_TEXTS", 300)
+    monkeypatch.setattr(V, "REQUEST_INPUTS", 50)
+    with psycopg.connect(db, autocommit=True) as conn:
+        for t in V.TABLES:
+            conn.execute(f"UPDATE {t} SET embedding = NULL")
+    work, cache = V.Work(tmp_path / "run"), V.Cache(tmp_path / "vectors.sqlite")
+    V.plan(db, work, cache, say=lambda *_: None)
+    distinct, said = work.count()[0], []
+    client = QueueLimited()
+    V.run(db, client, work, cache, say=said.append, max_in_flight=6, poll=0)
+    assert missing(db) == {t: 0 for t in V.TABLES}
+    assert client.refused                                  # the queue limit was hit ...
+    assert any("2 batches at once" in s for s in said)    # ... and the run held at what fits
+    assert client.fake.sent_texts == distinct              # refused batches cost nothing; nothing paid twice
+
+
+class Direct:
+    """The normal embeddings API (embeddings.create), as OpenAI answers it, counting what is sent."""
+
+    def __init__(self):
+        self.sent_texts, self.calls = 0, 0
+        self.embeddings = SimpleNamespace(create=self.create)
+
+    def create(self, model, input, dimensions, encoding_format):
+        self.calls += 1
+        self.sent_texts += len(input)
+        return SimpleNamespace(data=[SimpleNamespace(index=j, embedding=base64.b64encode(np.asarray(v, dtype="<f4").tobytes()).decode())
+                                     for j, v in enumerate(STUB.embed(input))])
+
+
+def test_direct_then_run(db, tmp_path, monkeypatch):
+    """direct sends what is still to do through the normal API; a run afterwards sends nothing more and writes every vector."""
+    monkeypatch.setattr(V, "REQUEST_INPUTS", 50)
+    with psycopg.connect(db, autocommit=True) as conn:
+        for t in V.TABLES:
+            conn.execute(f"UPDATE {t} SET embedding = NULL")
+    work, cache = V.Work(tmp_path / "run"), V.Cache(tmp_path / "vectors.sqlite")
+    V.plan(db, work, cache, say=lambda *_: None)
+    distinct = work.count()[0]
+    d = Direct()
+    done, tokens = V.direct(d, work, cache, say=lambda *_: None, tpm=10**9, parallel=4, chunk=300)
+    assert done == distinct and d.sent_texts == distinct and work.count("todo")[0] == 0
+    client = Client()
+    V.run(db, client, work, cache, say=lambda *_: None, poll=0)
+    assert client.fake.sent_texts == 0                  # nothing paid twice
+    assert missing(db) == {t: 0 for t in V.TABLES}
+    with psycopg.connect(db) as conn:
+        text, vec = conn.execute("SELECT text_en, embedding::text FROM comments LIMIT 1").fetchone()
+    assert np.allclose(np.array([float(x) for x in vec.strip("[]").split(",")]), STUB.embed([text])[0], atol=2e-3)
+
+
+class Cancellable(Client):
+    """Batches that never finish on their own; cancelled, each keeps its first request's vectors (OpenAI bills that part)."""
+
+    def __init__(self):
+        super().__init__()
+        self.cancelled = set()
+        self.batches = SimpleNamespace(create=self.fake.create, retrieve=self.retrieve, cancel=self.cancelled.add)
+
+    def retrieve(self, bid):
+        if bid not in self.cancelled:
+            return SimpleNamespace(status="in_progress", output_file_id=None)
+        b = self.fake.batches[bid]
+        if "output" not in b:
+            req = json.loads(self.fake.files[b["input"]].splitlines()[0])
+            self.fake.sent_texts += len(req["body"]["input"])
+            data = [{"index": j, "embedding": base64.b64encode(np.asarray(v, dtype="<f4").tobytes()).decode()}
+                    for j, v in enumerate(STUB.embed(req["body"]["input"]))]
+            b["output"] = f"file-out-{bid}"
+            self.fake.files[b["output"]] = json.dumps({"custom_id": req["custom_id"], "response": {"status_code": 200, "body": {"data": data}}})
+        return SimpleNamespace(status="cancelled", output_file_id=b["output"])
+
+
+def test_take_back_batches_keeps_what_they_finished(db, tmp_path, monkeypatch):
+    monkeypatch.setattr(V, "BATCH_TEXTS", 300)
+    monkeypatch.setattr(V, "REQUEST_INPUTS", 50)
+    with psycopg.connect(db, autocommit=True) as conn:
+        for t in V.TABLES:
+            conn.execute(f"UPDATE {t} SET embedding = NULL")
+    work, cache = V.Work(tmp_path / "run"), V.Cache(tmp_path / "vectors.sqlite")
+    V.plan(db, work, cache, say=lambda *_: None)
+    distinct = work.count()[0]
+    client = Cancellable()
+    for _ in range(2):
+        V.submit(client, work)   # two batches at OpenAI, never finishing
+    V.take_back_batches(client, work, cache, say=lambda *_: None, poll=0)
+    kept = client.fake.sent_texts
+    assert kept == 100 and work.count("sent")[0] == 0     # each kept its first request (50 texts); nothing left at OpenAI
+    d = Direct()
+    V.direct(d, work, cache, say=lambda *_: None, tpm=10**9, parallel=4)
+    assert d.sent_texts == distinct - kept                 # what the batches finished is not sent again
+    V.apply(db, work, cache, say=lambda *_: None)
+    assert missing(db) == {t: 0 for t in V.TABLES}
+
+
+def test_direct_after_a_crash_pays_nothing_twice(db, tmp_path, monkeypatch):
+    """Texts claimed by a direct run that stopped: those whose vectors came back are kept, only the rest is sent again."""
+    monkeypatch.setattr(V, "REQUEST_INPUTS", 50)
+    with psycopg.connect(db, autocommit=True) as conn:
+        for t in V.TABLES:
+            conn.execute(f"UPDATE {t} SET embedding = NULL")
+    work, cache = V.Work(tmp_path / "run"), V.Cache(tmp_path / "vectors.sqlite")
+    V.plan(db, work, cache, say=lambda *_: None)
+    distinct = work.count()[0]
+    rows = work.db.execute("SELECT h, ckey, body FROM texts LIMIT 120").fetchall()   # the crash: 120 claimed, 70 of them back
+    work.db.executemany("UPDATE texts SET status = 'direct' WHERE h = ?", [(h,) for h, _, _ in rows])
+    work.db.commit()
+    cache.put([(k, np.asarray(v, dtype="<f2").tobytes()) for (_, k, _), v in zip(rows[:70], STUB.embed([b for _, _, b in rows[:70]]))])
+    d = Direct()
+    V.direct(d, work, cache, say=lambda *_: None, tpm=10**9, parallel=4)
+    assert d.sent_texts == distinct - 70
+    V.apply(db, work, cache, say=lambda *_: None)
+    assert missing(db) == {t: 0 for t in V.TABLES}

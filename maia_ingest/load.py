@@ -35,7 +35,9 @@ TABLES = {
     "platform_posts": (S.platform_posts, ["platform", "post_id"], "text_en"),
     "linkedin_audience": (S.linkedin_audience, ["mep_id"], None),
     "comments": (S.comments, ["mep_id", "platform", "comment_key"], "text_en"),
+    "comment_repeats": (S.comment_repeats, ["mep_id", "platform", "comment_key"], None),   # after comments: linked to them
 }
+NOT_UNIQUE = {"comment_repeats"}   # copies of one comment share its key (and can be the same text on the same day)
 CHILDREN = [t for t in TABLES if t not in ("member_states", "members")]
 
 
@@ -55,12 +57,16 @@ def _clean(v):
     return v
 
 
-def build(scope):
-    """Every table's rows for the scope, read once."""
+def build(scope, only=None):
+    """Every table's rows for the scope, read once (only: just these tables, and what they are built from)."""
     frames = {}
     for table, (reader, _, _) in TABLES.items():
+        if only and table not in only and not (table == "comments" and "comment_repeats" in only):
+            continue
         if table == "posts":
             frames[table] = reader(scope, accounts=S.member_accounts(None))
+        elif table == "comment_repeats":
+            frames[table] = reader(scope, frames["comments"])
         else:
             frames[table] = reader(None if table == "member_states" else scope)
     return frames
@@ -74,11 +80,25 @@ def check(frames, scope):
         if bad:
             problems.append(f"{table}: columns that must never be loaded: {bad}")
         pk = TABLES[table][1]
-        if len(frame) and frame.duplicated(pk).any():
+        if table not in NOT_UNIQUE and len(frame) and frame.duplicated(pk).any():
             problems.append(f"{table}: {int(frame.duplicated(pk).sum())} rows repeat the key {pk}")
+    ev = frames.get("evidence")
+    if ev is not None and len(ev):
+        # each evidence record is also a card (its point in cards_search): the API skips evidence already shown as a card by this id.
+        # hosting/data/evidence.csv older than member_cards.jsonl gave old ids (m101-evidence1 vs 197504-evidence1, 26 Nov), and the
+        # same evidence then reached the answer twice: refresh the bundle (2_dashboard/export_bundle.py) and load again
+        cards = {cid for cid, _, _ in S.card_records()}
+        lost = sorted(set(ev["card_id"].dropna()) - cards)
+        if lost:
+            problems.append(f"evidence: {len(lost)} records without their card in member_cards.jsonl (e.g. {lost[:3]}): "
+                            "hosting/data/evidence.csv is older than the cards; run 2_dashboard/export_bundle.py, then load again")
+    if "members" not in frames:   # a load of some tables only: the MEPs already in the database are the known ones
+        return _raise(problems)
     known = set(frames["members"]["mep_id"])
     for table in CHILDREN:
-        f = frames[table]
+        f = frames.get(table)
+        if f is None:
+            continue
         if "mep_id" in f.columns and len(f):
             stray = set(f["mep_id"].dropna().astype(int)) - known
             if stray:
@@ -87,6 +107,10 @@ def check(frames, scope):
         missing = set(scope) - known
         if missing:
             problems.append(f"MEPs asked for but not in the member list: {sorted(missing)}")
+    _raise(problems)
+
+
+def _raise(problems):
     if problems:
         raise CheckFailed("\n".join(problems))
 
@@ -102,20 +126,22 @@ def _copy(cur, table, frame, columns):
     return columns
 
 
-def write(conn, frames, scope, embedder, run_info):
-    """One transaction: replace the scope's rows in every table; returns rows written per table."""
+def write(conn, frames, scope, embedder, run_info, only=None):
+    """One transaction: replace the scope's rows in every table (only: in these tables, nothing else touched); returns rows
+    written per table."""
     counts = {}
+    tables = [t for t in TABLES if not only or t in only]
     with conn.transaction():
         cur = conn.cursor()
         run_id = cur.execute(
             "INSERT INTO ingest_runs (mode, scope, uploaded_by, run_by, ica_key_owner, input_hashes, status) "
             "VALUES (%s, %s, %s, %s, %s, %s, 'running') RETURNING run_id",
-            ("all" if scope is None else "members", json.dumps({"mep_ids": sorted(scope) if scope else None}),
+            ("all" if scope is None else "members", json.dumps({"mep_ids": sorted(scope) if scope else None, "tables": sorted(only) if only else None}),
              run_info.get("uploaded_by"), run_info.get("run_by"), run_info.get("ica_key_owner"),
              json.dumps(run_info.get("input_hashes", {})))).fetchone()[0]
         ids = sorted(scope) if scope is not None else None
         # children of the MEPs in scope go first (they point at members)
-        for table in reversed(CHILDREN):
+        for table in reversed([t for t in CHILDREN if t in tables]):
             if table == "edge_cases":
                 cur.execute("DELETE FROM edge_cases WHERE mep_id IS NULL OR mep_id = ANY(%s)" if ids else "DELETE FROM edge_cases",
                             (ids,) if ids else None)
@@ -123,7 +149,7 @@ def write(conn, frames, scope, embedder, run_info):
                 cur.execute(f"DELETE FROM {table}")
             else:
                 cur.execute(f"DELETE FROM {table} WHERE mep_id = ANY(%s)", (ids,))
-        for table in TABLES:
+        for table in tables:
             frame = frames[table].copy()
             reader, pk, text_col = TABLES[table]
             if text_col and len(frame) and embedder is not None:   # (None: --embed none, the texts without vectors)
@@ -139,13 +165,14 @@ def write(conn, frames, scope, embedder, run_info):
                 cur.execute(f"INSERT INTO {table} ({', '.join(columns)}) SELECT {', '.join(columns)} FROM _in_{table}")
             counts[table] = len(frame)
         # per-day comment counts by theme (maia-db 009, KAI's comment_days), from the comments just written
-        cur.execute("DELETE FROM comment_days" + (" WHERE mep_id = ANY(%s)" if ids else ""), (ids,) if ids else None)
-        cur.execute("INSERT INTO comment_days (mep_id, platform, theme_key, day, comments) "
-                    "SELECT mep_id, platform, theme_key, (commented_at AT TIME ZONE 'UTC')::date, count(*) FROM comments "
-                    "WHERE theme_key IS NOT NULL AND commented_at IS NOT NULL" + (" AND mep_id = ANY(%s)" if ids else "")
-                    + " GROUP BY 1, 2, 3, 4", (ids,) if ids else None)
-        counts["comment_days"] = cur.rowcount
-        if ids is None:   # a full load: MEPs no longer in the list go
+        if "comments" in tables:
+            cur.execute("DELETE FROM comment_days" + (" WHERE mep_id = ANY(%s)" if ids else ""), (ids,) if ids else None)
+            cur.execute("INSERT INTO comment_days (mep_id, platform, theme_key, day, comments) "
+                        "SELECT mep_id, platform, theme_key, (commented_at AT TIME ZONE 'UTC')::date, count(*) FROM comments "
+                        "WHERE theme_key IS NOT NULL AND commented_at IS NOT NULL" + (" AND mep_id = ANY(%s)" if ids else "")
+                        + " GROUP BY 1, 2, 3, 4", (ids,) if ids else None)
+            counts["comment_days"] = cur.rowcount
+        if ids is None and not only:   # a full load: MEPs no longer in the list go
             cur.execute("DELETE FROM members WHERE NOT (mep_id = ANY(%s))", (sorted(set(frames["members"]["mep_id"])),))
         cur.execute("UPDATE ingest_runs SET finished_at = clock_timestamp(), status = 'done', row_counts = %s WHERE run_id = %s",
                     (json.dumps(counts), run_id))
@@ -165,13 +192,13 @@ def prune(database_url, keep):
     return len(gone)
 
 
-def run(database_url, scope, embedder, run_info=None, check_only=False):
+def run(database_url, scope, embedder, run_info=None, check_only=False, only=None):
     started = time.time()
-    frames = build(scope)
+    frames = build(scope, only)
     check(frames, scope)
-    summary = {t: len(f) for t, f in frames.items()}
+    summary = {t: len(f) for t, f in frames.items() if not only or t in only}
     if check_only:
         return None, summary, time.time() - started
     with psycopg.connect(database_url) as conn:
-        run_id, counts = write(conn, frames, scope, embedder, run_info or {})
+        run_id, counts = write(conn, frames, scope, embedder, run_info or {}, only)
     return run_id, counts, time.time() - started

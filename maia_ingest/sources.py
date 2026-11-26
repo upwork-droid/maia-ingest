@@ -10,7 +10,7 @@ from functools import lru_cache
 import pandas as pd
 
 from .config import (CLUSTERING, COUNTRY, DASHBOARD_OUT, HOSTING_DATA, PLATFORMS, POST_FILES, PREPROCESSED, READ, SOCIAL,
-                     TAGS, TOBACCO, country_codes)
+                     SOURCE, TAGS, TOBACCO, country_codes)
 
 
 def _in(scope, ids):
@@ -376,3 +376,71 @@ def comments(scope=None):
         out.loc[part.index, "kind"] = [tags.get(k, ("", ""))[0] or None for k in part["comment_key"]]
         out.loc[part.index, "stance"] = [tags.get(k, ("", ""))[1] or None for k in part["comment_key"]]
     return out
+
+
+# The copies step 1 set aside as repeats (EU_TPD_dashboard 5_member_analysis/preprocessing/comment_repeats.py: the same English
+# comment under the same MEP on a platform counts once): in 1_social_media/cleaned_comments/<platform>_comments_not_usable.csv,
+# validation_reason "repeated_text". Per platform: (English text, when, post id, post link). Facebook has no comment date (the post's)
+# and only the page's address (no post link: maia-db's api.post_link finds it from the post id); YouTube's post is the video.
+# Never the author columns.
+REPEAT_FILES = SOCIAL / "cleaned_comments"
+REPEAT_COLUMNS = {
+    "facebook": ("translated_comment", "post_created_at_utc", "fixed_post_id", None),
+    "instagram": ("translated_comment", "timestamp", "post_id", "post_url"),
+    "linkedin": ("translated_comment", "comment_created_at_utc", "post_id", "post_url"),
+    "tiktok": ("translated_text", "published_at", "post_id", "post_url"),
+    "x": ("translated_comment", "comment_created_at_utc", "post_id", "post_url"),
+    "youtube": ("translated_text", "comment_published_at", "video_id", None),
+}
+
+
+@lru_cache(maxsize=1)
+def _repeat_rule():
+    """Step 1's own text_key (the same comment = the same letters and digits, case ignored), read from its file: one rule."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "eu_comment_repeats", SOURCE / "5_member_analysis" / "preprocessing" / "comment_repeats.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.text_key
+
+
+@lru_cache(maxsize=len(REPEAT_COLUMNS))
+def _repeat_rows(platform):
+    """Every set-aside copy on one platform (read once per process: a load in batches reads each file once)."""
+    english, when, post, link = REPEAT_COLUMNS[platform]
+    path = REPEAT_FILES / f"{platform}_comments_not_usable.csv"
+    if not path.exists():
+        return pd.DataFrame(columns=["mep_id", "platform", "key", "text_en", "commented_at", "post_id", "post_url"])
+    parts = []
+    for chunk in pd.read_csv(path, usecols=["member_id", "validation_reason", english, when, post] + ([link] if link else []),
+                             chunksize=500_000, **READ):
+        c = chunk[chunk["validation_reason"] == "repeated_text"]
+        parts.append(pd.DataFrame({
+            "mep_id": c["member_id"].str.rsplit("-", n=1).str[-1].map(_int), "platform": platform,
+            "text_en": c[english],
+            "commented_at": pd.to_datetime(c[when], utc=True, errors="coerce", format="mixed"),
+            "post_id": c[post].replace("", None),
+            "post_url": c[link].replace("", None) if link else None}))
+    out = pd.concat(parts, ignore_index=True)
+    out["key"] = out["text_en"].map(_repeat_rule())
+    return out
+
+
+def comment_repeats(scope=None, kept_comments=None):
+    """The "+n similar" copies under each kept comment: each copy linked to the comment kept (same MEP, platform and text by
+    step 1's rule). Only comments with repeat_copies > 1 have copies. Copies whose kept comment isn't loaded are left out."""
+    c = kept_comments if kept_comments is not None else comments(scope)   # (a load passes the comments it just read)
+    kept = c[c["repeat_copies"].fillna(1) > 1]
+    rule = _repeat_rule()
+    link = {(m, p, rule(t)): k for m, p, t, k in zip(kept["mep_id"], kept["platform"], kept["text_en"], kept["comment_key"])}
+    frames = []
+    for platform in REPEAT_COLUMNS:
+        rows = _repeat_rows(platform)
+        if scope is not None:
+            rows = rows[rows["mep_id"].isin(scope)]
+        keys = [link.get((m, platform, k)) for m, k in zip(rows["mep_id"], rows["key"])]
+        rows = rows.assign(comment_key=keys)
+        frames.append(rows[rows["comment_key"].notna()])
+    out = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+    return out[["comment_key", "mep_id", "platform", "text_en", "commented_at", "post_id", "post_url"]].reset_index(drop=True)
