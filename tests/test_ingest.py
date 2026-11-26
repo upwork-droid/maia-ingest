@@ -60,7 +60,8 @@ def test_database_matches_the_sources(db):
     assert count(db, "SELECT count(*) FROM cards") == len(S.cards(scope))
     assert count(db, "SELECT count(*) FROM themes WHERE card_id IS NOT NULL") > 0, "top themes link to their card points"
     assert count(db, "SELECT count(*) FROM member_states") == 28
-    assert count(db, "SELECT count(*) FROM platform_cards WHERE mep_id = %s", AALTOLA) == 4
+    from maia_ingest.platform_cards import platform_cards   # as many as the dashboard's card file has for him (LinkedIn, X …)
+    assert count(db, "SELECT count(*) FROM platform_cards WHERE mep_id = %s", AALTOLA) == len(platform_cards({AALTOLA})) > 0
     assert count(db, "SELECT count(*) FROM platform_posts WHERE mep_id = %s", AALTOLA) > 0
 
 

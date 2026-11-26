@@ -126,7 +126,7 @@ def write(conn, frames, scope, embedder, run_info):
         for table in TABLES:
             frame = frames[table].copy()
             reader, pk, text_col = TABLES[table]
-            if text_col and len(frame):
+            if text_col and len(frame) and embedder is not None:   # (None: --embed none, the texts without vectors)
                 frame["embedding"] = [vector_literal(v) for v in embedder.embed(frame[text_col].astype(str).tolist())]
             columns = list(frame.columns)
             columns = _copy(cur, table, frame, columns)
@@ -147,9 +147,22 @@ def write(conn, frames, scope, embedder, run_info):
         counts["comment_days"] = cur.rowcount
         if ids is None:   # a full load: MEPs no longer in the list go
             cur.execute("DELETE FROM members WHERE NOT (mep_id = ANY(%s))", (sorted(set(frames["members"]["mep_id"])),))
-        cur.execute("UPDATE ingest_runs SET finished_at = now(), status = 'done', row_counts = %s WHERE run_id = %s",
+        cur.execute("UPDATE ingest_runs SET finished_at = clock_timestamp(), status = 'done', row_counts = %s WHERE run_id = %s",
                     (json.dumps(counts), run_id))
     return run_id, counts
+
+
+def prune(database_url, keep):
+    """After a full load in batches: MEPs no longer in the member list go, with everything that points at them (as a single
+    full load does). Returns how many went."""
+    with psycopg.connect(database_url) as conn, conn.transaction():
+        cur = conn.cursor()
+        gone = [r[0] for r in cur.execute("SELECT mep_id FROM members WHERE NOT (mep_id = ANY(%s))", (sorted(keep),))]
+        if gone:
+            for table in list(reversed(CHILDREN)) + ["comment_days"]:
+                cur.execute(f"DELETE FROM {table} WHERE mep_id = ANY(%s)", (gone,))
+            cur.execute("DELETE FROM members WHERE mep_id = ANY(%s)", (gone,))
+    return len(gone)
 
 
 def run(database_url, scope, embedder, run_info=None, check_only=False):

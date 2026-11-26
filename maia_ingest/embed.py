@@ -48,6 +48,10 @@ class OpenAIEmbedder:
             q = f"SELECT key, v FROM vectors WHERE key IN ({','.join('?' * len(chunk))})"
             have.update({k: list(struct.unpack(f"{EMBED_DIMS}e", v)) for k, v in self.db.execute(q, chunk)})
         todo = [(k, t) for k, t in zip(keys, texts) if k not in have]
+        if todo:   # a text longer than the model takes is cut to its limit (vectors.cut: the same rule as the batch run)
+            from .vectors import cut, encoder
+            enc = encoder()
+            todo = [(k, cut(t, enc)[0]) for k, t in todo]
         for i in range(0, len(todo), self.BATCH):
             batch = todo[i:i + self.BATCH]
             reply = self.client.embeddings.create(model=EMBED_MODEL, dimensions=EMBED_DIMS, input=[t for _, t in batch])

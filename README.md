@@ -5,6 +5,7 @@ Part 2 of MAIA: loads EU_TPD_dashboard's finished outputs into maia-db. It never
 ```
 DATABASE_URL=postgresql://maia_ingest:...@host/maia ../.venv/bin/python -m maia_ingest --members 256810,257081 --embed stub
 ... --all --embed openai --yes-cost      # everyone with real vectors (prints the cost first; needs OPENAI_API_KEY)
+... --all --batch 50 --embed none        # everyone, 50 MEPs per transaction, no vectors (free; to check the data in pgAdmin)
 ... --members ... --check                # read and check only; nothing written
 ```
 
@@ -27,3 +28,7 @@ Tested on a 5-MEP sample (55,646 comments, every one with its tags) in ~2 min. *
 a fast path is still to build: write the tables to files, load them with `COPY` with the vector index dropped and rebuilt
 afterwards, and embed through OpenAI's Batch API (half price). The row-by-row path here is for one MEP at a time.
 Not yet loaded: `comment_repeats` ("+n similar"), from the preprocessing's set-aside copies.
+
+Own posts: `platform_posts` holds the MEPs' own posts with text, per platform as rows (`sources.OWN_POSTS`: LinkedIn, X;
+X from EU_TPD_dashboard's merged deliveries, `1_social_media/own_posts.py`). Posts that are only links, mentions or emoji are
+left out (they count on the dashboard, but have nothing to search).

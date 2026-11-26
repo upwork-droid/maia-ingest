@@ -293,14 +293,26 @@ def cards(scope=None):
     return pd.DataFrame(rows)
 
 
+# the MEPs' own posts with their text, per platform (rows, not columns: a new platform = one more entry): (file, comment-count column)
+OWN_POSTS = {"linkedin": (SOCIAL / "LI_translated_comments" / "linkedin_posts_translated.csv", "comments"),
+             "x": (SOCIAL / "X_posts_translated" / "x_posts_translated.csv", "comments_total")}   # (own_posts.py, merged deliveries)
+
+
 def platform_posts(scope=None):
-    d = pd.read_csv(SOCIAL / "LI_translated_comments" / "linkedin_posts_translated.csv", **READ)
-    d["mep"] = d["mep_id"].map(_int)
-    d = d[d["mep"].notna() & _in(scope, d["mep"]) & (d["text_en"].str.strip() != "")]
-    return pd.DataFrame({"mep_id": d["mep"].astype(int), "platform": "linkedin", "post_id": d["post_id"],
-                         "posted_at": pd.to_datetime(d["post_created_at_utc"], utc=True, errors="coerce"), "url": d["post_url"],
-                         "text_en": d["text_en"], "text_original": d["text_original"].replace("", None),
-                         "comments": d["comments"].map(_int)}).drop_duplicates(["platform", "post_id"])
+    """Every own post with words to read (a post that is only links, mentions or emoji counts on the dashboard, but has no text)."""
+    frames = []
+    for platform, (path, comments) in OWN_POSTS.items():
+        if not path.exists():
+            continue
+        d = pd.read_csv(path, **READ)
+        d["mep"] = d["mep_id"].map(_int)
+        d = d[d["mep"].notna() & _in(scope, d["mep"]) & (d["text_en"].str.strip() != "")]
+        frames.append(pd.DataFrame({"mep_id": d["mep"].astype(int), "platform": platform, "post_id": d["post_id"],
+                                    "posted_at": pd.to_datetime(d["post_created_at_utc"], utc=True, errors="coerce"), "url": d["post_url"],
+                                    "text_en": d["text_en"], "text_original": d["text_original"].replace("", None),
+                                    "comments": d[comments].map(_int)}))
+    cols = ["mep_id", "platform", "post_id", "posted_at", "url", "text_en", "text_original", "comments"]
+    return (pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=cols)).drop_duplicates(["platform", "post_id"])
 
 
 def linkedin_audience(scope=None):
