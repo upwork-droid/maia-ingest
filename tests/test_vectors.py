@@ -286,3 +286,18 @@ def test_direct_after_a_crash_pays_nothing_twice(db, tmp_path, monkeypatch):
     assert d.sent_texts == distinct - 70
     V.apply(db, work, cache, say=lambda *_: None)
     assert missing(db) == {t: 0 for t in V.TABLES}
+
+
+@pytest.mark.parametrize("few", [0, 10**9])
+def test_apply_both_paths(db, tmp_path, monkeypatch, few):
+    """apply fills every row both ways: a few rows looked up by hash, or many through one pass over the cache."""
+    monkeypatch.setattr(V, "FEW_MISSING", few)
+    monkeypatch.setattr(V, "REQUEST_INPUTS", 50)
+    with psycopg.connect(db, autocommit=True) as conn:
+        for t in V.TABLES:
+            conn.execute(f"UPDATE {t} SET embedding = NULL")
+    work, cache = V.Work(tmp_path / "run"), V.Cache(tmp_path / "vectors.sqlite")
+    V.plan(db, work, cache, say=lambda *_: None)
+    V.direct(Direct(), work, cache, say=lambda *_: None, tpm=10**9, parallel=4)
+    V.apply(db, work, cache, say=lambda *_: None)
+    assert missing(db) == {t: 0 for t in V.TABLES}

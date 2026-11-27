@@ -43,6 +43,7 @@ MAX_IN_FLIGHT = 4            # batches waiting at once (--max-in-flight); lowere
 POLL_SECONDS = 60
 DIRECT_TPM = 6_000_000       # direct: tokens a minute, under the account's limit (x-ratelimit-limit-tokens: 10M on researchtoolpro)
 DIRECT_PARALLEL = 16         # direct: requests at once
+FEW_MISSING = 2_000_000      # apply: up to this many rows to fill, only their vectors are looked up; more: one pass over the cache
 MANY_ROWS = 200_000          # more missing vectors than this in a table: its vector index is dropped and built once at the end
 PRICE_BATCH, PRICE_STANDARD = 0.065, 0.13   # USD per 1M tokens, text-embedding-3-large (Batch API = half)
 # table -> its text column. Every row whose vector is missing is filled; rows are matched to their text by md5(text)
@@ -395,22 +396,43 @@ def apply(url, work, cache, say=print, group=25):
         if not any(missing.values()):
             say("  every row has its vector")
             return
-        say("  the cached vectors into a staging table (one pass over the cache) ...")
         conn.execute("DROP TABLE IF EXISTS _vectors")
         conn.execute(f"CREATE UNLOGGED TABLE _vectors (h text, v halfvec({EMBED_DIMS}))")
-        src = sqlite3.connect(cache.path, timeout=120)
-        src.execute("ATTACH DATABASE ? AS w", (str(work.folder / "work.sqlite"),))
         n, t0 = 0, time.time()
-        with conn.cursor().copy("COPY _vectors (h, v) FROM STDIN WITH (FORMAT BINARY)") as cp:
-            cp.set_types(["text", "bytea"])   # the bytes ARE pgvector's binary halfvec (halfvec_binary)
-            # CROSS JOIN keeps the cache as the outer loop: read in its own order, the work list looked up by its ckey index
-            for h, v in src.execute("SELECT t.h, c.v FROM vectors c CROSS JOIN w.texts t ON t.ckey = c.key "
-                                    "WHERE t.status IN ('done', 'cached')"):
-                cp.write_row((h, halfvec_binary(v)))
-                n += 1
-                if n % 1_000_000 == 0:
-                    say(f"    {n:,} vectors staged · {(time.time() - t0) / 60:.0f} min")
-        src.close()
+        if sum(missing.values()) <= FEW_MISSING:
+            # a few rows to fill (new posts, one MEP): only their vectors, looked up by hash. Staging the whole 12M cache for
+            # 168k Facebook posts took ~20 min of disk work (27 Nov)
+            hashes = set()
+            for table, col in TABLES.items():
+                if missing[table]:
+                    hashes |= {r[0] for r in conn.execute(f"SELECT DISTINCT md5({col}) FROM {table} WHERE embedding IS NULL")}
+            say(f"  {len(hashes):,} distinct texts to fill: their vectors from the cache ...")
+            hl = sorted(hashes)
+            with conn.cursor().copy("COPY _vectors (h, v) FROM STDIN WITH (FORMAT BINARY)") as cp:
+                cp.set_types(["text", "bytea"])
+                for i in range(0, len(hl), 900):
+                    part = hl[i:i + 900]
+                    keys = dict(work.db.execute(f"SELECT h, ckey FROM texts WHERE status IN ('done', 'cached') AND h IN "
+                                                f"({','.join('?' * len(part))})", part))
+                    vecs = cache.get(list(keys.values()))
+                    for h, k in keys.items():
+                        if k in vecs:
+                            cp.write_row((h, halfvec_binary(vecs[k])))
+                            n += 1
+        else:
+            say("  the cached vectors into a staging table (one pass over the cache) ...")
+            src = sqlite3.connect(cache.path, timeout=120)
+            src.execute("ATTACH DATABASE ? AS w", (str(work.folder / "work.sqlite"),))
+            with conn.cursor().copy("COPY _vectors (h, v) FROM STDIN WITH (FORMAT BINARY)") as cp:
+                cp.set_types(["text", "bytea"])   # the bytes ARE pgvector's binary halfvec (halfvec_binary)
+                # CROSS JOIN keeps the cache as the outer loop: read in its own order, the work list looked up by its ckey index
+                for h, v in src.execute("SELECT t.h, c.v FROM vectors c CROSS JOIN w.texts t ON t.ckey = c.key "
+                                        "WHERE t.status IN ('done', 'cached')"):
+                    cp.write_row((h, halfvec_binary(v)))
+                    n += 1
+                    if n % 1_000_000 == 0:
+                        say(f"    {n:,} vectors staged · {(time.time() - t0) / 60:.0f} min")
+            src.close()
         say(f"  {n:,} vectors staged; indexing them ...")
         conn.execute("CREATE INDEX _vectors_h ON _vectors (h)")
         conn.execute("ANALYZE _vectors")

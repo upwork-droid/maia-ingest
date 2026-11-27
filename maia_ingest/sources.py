@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 from functools import lru_cache
+from pathlib import Path
 
 import pandas as pd
 
@@ -30,6 +31,9 @@ def handle(url):
     if "profile.php" in v:
         return re.sub(r"^(https?://)?(www\.|m\.|web\.)?", "", v)
     v = re.sub(r"^(https?://)?(www\.|m\.|web\.|mobile\.)?", "", v.split("?")[0]).rstrip("/")
+    m = re.match(r"(?:[a-z]{2}\.)?linkedin\.com/(?:in|company)/([^/]+)", v)   # a page inside a LinkedIn profile -> the profile
+    if m:
+        return m.group(1)
     return v.rsplit("/", 1)[-1]
 
 
@@ -167,7 +171,7 @@ def posts(scope=None, accounts=None):
                                     "url": d["post_url"], "reactions": d["reactions_total"].map(_int),
                                     "comments": d["comments_total"].map(_int) if "comments_total" in d else None}))
     out = pd.concat(frames, ignore_index=True)
-    out = out[out["mep_id"].notna() & (out["post_id"] != "")]
+    out = out[out["mep_id"].notna() & (out["post_id"] != "") & _in_dashboard_period(out["posted_at"])]
     out["mep_id"] = out["mep_id"].astype(int)
     out = out[_in(scope, out["mep_id"])]
     return out.drop_duplicates(["platform", "post_id"])
@@ -293,9 +297,28 @@ def cards(scope=None):
     return pd.DataFrame(rows)
 
 
-# the MEPs' own posts with their text, per platform (rows, not columns: a new platform = one more entry): (file, comment-count column)
+def _own_post_platforms():
+    """EU_TPD_dashboard's one list of platforms with own-post deliveries (1_social_media/own_post_platforms.py), read from its file."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("eu_own_post_platforms", SOCIAL / "own_post_platforms.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+# the MEPs' own posts with their text, per platform (rows, not columns): (file, comment-count column). LinkedIn's posts come with its
+# comment collection; every other platform is a post delivery merged by own_posts.py (X, Facebook, …: a new one is one entry there)
+_OWN = _own_post_platforms()
+
+
+def _in_dashboard_period(posted):
+    """The dashboard's period (EU_TPD_dashboard 2_dashboard/config.json, own_post_platforms.period): MAIA holds only the posts the
+    dashboard counts, so it never quotes or counts a post the dashboard leaves out."""
+    start, end = _OWN.period(SOURCE)
+    day = posted.dt.strftime("%Y-%m-%d")
+    return day.notna() & (day >= start) & ((day <= end) if end else True)
 OWN_POSTS = {"linkedin": (SOCIAL / "LI_translated_comments" / "linkedin_posts_translated.csv", "comments"),
-             "x": (SOCIAL / "X_posts_translated" / "x_posts_translated.csv", "comments_total")}   # (own_posts.py, merged deliveries)
+             **{p: (Path(_OWN.merged_path(p)), "comments_total") for p in _OWN.PLATFORMS}}
 
 
 def platform_posts(scope=None):
@@ -312,7 +335,10 @@ def platform_posts(scope=None):
                                     "text_en": d["text_en"], "text_original": d["text_original"].replace("", None),
                                     "comments": d[comments].map(_int)}))
     cols = ["mep_id", "platform", "post_id", "posted_at", "url", "text_en", "text_original", "comments"]
-    return (pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=cols)).drop_duplicates(["platform", "post_id"])
+    out = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=cols)
+    if len(out):
+        out = out[_in_dashboard_period(out["posted_at"])]
+    return out.drop_duplicates(["platform", "post_id"])
 
 
 def linkedin_audience(scope=None):

@@ -29,6 +29,11 @@ a fast path is still to build: write the tables to files, load them with `COPY` 
 afterwards, and embed through OpenAI's Batch API (half price). The row-by-row path here is for one MEP at a time.
 Not yet loaded: `comment_repeats` ("+n similar"), from the preprocessing's set-aside copies.
 
-Own posts: `platform_posts` holds the MEPs' own posts with text, per platform as rows (`sources.OWN_POSTS`: LinkedIn, X;
-X from EU_TPD_dashboard's merged deliveries, `1_social_media/own_posts.py`). Posts that are only links, mentions or emoji are
-left out (they count on the dashboard, but have nothing to search).
+Own posts: `platform_posts` holds the MEPs' own posts with text, per platform as rows (`sources.OWN_POSTS`): LinkedIn from its
+comment collection, and every platform with post deliveries (X, Facebook) from EU_TPD_dashboard's one list,
+`1_social_media/own_post_platforms.py` (the merged deliveries of `own_posts.py`, run by `scripts/add_posts.py`). A new platform is
+one entry there; maia-be's `country/eu.json` (`own_post_platforms`) says which platforms MAIA holds post texts for, and maia-be
+checks at startup that maia-db holds the same ones (`/api/health` → `own_posts`). Posts that are only links, mentions or emoji are
+left out (they count on the dashboard, but have nothing to search). After a delivery, `add_posts.py` prints the load for the MEPs
+that changed: `--members … --only posts,platform_stats,weekly_activity,cards,platform_cards,platform_posts --embed none`, then
+`python -m maia_ingest.vectors plan` (texts already embedded come from the cache, free).
