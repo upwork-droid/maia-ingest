@@ -33,6 +33,8 @@ TABLES = {
     "cards": (S.cards, ["card_id"], "text"),
     "platform_cards": (PC.platform_cards, ["card_id"], "text"),
     "platform_posts": (S.platform_posts, ["platform", "post_id"], "text_en"),
+    "post_topics": (S.post_topics, ["topic_key"], "text"),
+    "post_topic_posts": (S.post_topic_posts, ["platform", "post_id"], None),   # after post_topics: linked to them
     "linkedin_audience": (S.linkedin_audience, ["mep_id"], None),
     "comments": (S.comments, ["mep_id", "platform", "comment_key"], "text_en"),
     "comment_repeats": (S.comment_repeats, ["mep_id", "platform", "comment_key"], None),   # after comments: linked to them
@@ -92,6 +94,12 @@ def check(frames, scope):
         if lost:
             problems.append(f"evidence: {len(lost)} records without their card in member_cards.jsonl (e.g. {lost[:3]}): "
                             "hosting/data/evidence.csv is older than the cards; run 2_dashboard/export_bundle.py, then load again")
+    pt, links = frames.get("post_topics"), frames.get("post_topic_posts")
+    if links is not None and len(links):
+        if pt is None:
+            problems.append("post_topic_posts: load it with post_topics (each link points at a topic)")
+        elif not links["topic_key"].isin(set(pt["topic_key"])).all():
+            problems.append(f"post_topic_posts: {int((~links['topic_key'].isin(set(pt['topic_key']))).sum())} links to a topic not loaded")
     if "members" not in frames:   # a load of some tables only: the MEPs already in the database are the known ones
         return _raise(problems)
     known = set(frames["members"]["mep_id"])
@@ -194,6 +202,8 @@ def prune(database_url, keep):
 
 def run(database_url, scope, embedder, run_info=None, check_only=False, only=None):
     started = time.time()
+    if only and "post_topics" in only:   # the links point at the topics: they are replaced with them
+        only = set(only) | {"post_topic_posts"}
     frames = build(scope, only)
     check(frames, scope)
     summary = {t: len(f) for t, f in frames.items() if not only or t in only}

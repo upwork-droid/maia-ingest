@@ -47,7 +47,7 @@ FEW_MISSING = 2_000_000      # apply: up to this many rows to fill, only their v
 MANY_ROWS = 200_000          # more missing vectors than this in a table: its vector index is dropped and built once at the end
 PRICE_BATCH, PRICE_STANDARD = 0.065, 0.13   # USD per 1M tokens, text-embedding-3-large (Batch API = half)
 # table -> its text column. Every row whose vector is missing is filled; rows are matched to their text by md5(text)
-TABLES = {"cards": "text", "platform_cards": "text", "platform_posts": "text_en", "comments": "text_en"}
+TABLES = {"cards": "text", "platform_cards": "text", "platform_posts": "text_en", "post_topics": "text", "comments": "text_en"}
 # (a big table's secondary indexes are dropped and rebuilt by apply, from their own definitions)
 
 

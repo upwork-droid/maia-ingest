@@ -341,6 +341,72 @@ def platform_posts(scope=None):
     return out.drop_duplicates(["platform", "post_id"])
 
 
+# the topics of the MEPs' own posts, as the dashboard shows them: every platform with own-post deliveries (the EU pipeline's one list,
+# own_post_platforms.py: X, Facebook, YouTube, …) from the post-topic pipeline's summary (label, share of the posts with words, posts,
+# description) and its member files (the post ids, a few examples); LinkedIn from people.json's audience summary (la.tp: the same four
+# fields, no post ids, so LinkedIn posts carry no topic). Facebook and X were listed here by hand, and YouTube's topics were left out
+# (30 Nov 2026)
+POST_TOPICS = SOURCE / "5_member_analysis" / "post_topics"
+PLATFORM_NAMES = {"linkedin": "LinkedIn", **{p: _OWN.PLATFORMS[p]["name"] for p in _OWN.PLATFORMS}}
+
+
+def _topic_files():
+    """(platform, mep_id, the summary's topics [label, share, posts, description], the member file's topics) per MEP and platform."""
+    for platform in _OWN.PLATFORMS:
+        path = POST_TOPICS / platform / f"{platform}_post_topics.json"
+        if not path.exists():
+            continue
+        for mep, m in json.load(open(path, encoding="utf-8")).get("meps", {}).items():
+            f = POST_TOPICS / platform / "members" / f"{mep}.json"
+            detail = json.load(open(f, encoding="utf-8")).get("topics", []) if f.exists() else []
+            yield platform, _int(mep), m.get("tp") or [], detail
+    for p in people():
+        if (p.get("la") or {}).get("tp"):
+            yield "linkedin", _int(p.get("mep")), p["la"]["tp"], []
+
+
+def _ids(v):
+    return [str(x) for x in (ast.literal_eval(v) if isinstance(v, str) else v or [])]
+
+
+def post_topics(scope=None):
+    who = members(scope).set_index("mep_id")
+    state = {code: name for name, code in country_codes().items()}
+    rows = []
+    for platform, mep, tp, detail in _topic_files():
+        if mep not in who.index:
+            continue
+        m = who.loc[mep]
+        by_label = {t.get("label"): t for t in detail}
+        for i, (label, share, posts, description) in enumerate(tp, 1):
+            t = by_label.get(label, {})
+            ex = t.get("examples")
+            ex = ast.literal_eval(ex) if isinstance(ex, str) else ex
+            rows.append({
+                "topic_key": f"{mep}-{t.get('topic_id') or f'{platform}-{i}'}", "mep_id": mep, "platform": platform, "label": label,
+                "description": description or None, "share": share, "posts": _int(posts),
+                "examples": json.dumps((ex or [])[:3], ensure_ascii=False),
+                # the card style (who · group · party · state | kind | what): the vector matches a question by the MEP as by the topic
+                "text": f"{m['name']} · {m['ep_group']} · {m['national_party']} · {state.get(m['member_state'], m['member_state'])} | own post topic | "
+                        f"What they post about on {PLATFORM_NAMES.get(platform, platform)}: {label} ({share:g}% of their posts with "
+                        f"text, {_int(posts)} posts). {description or ''}".strip()})
+    cols = ["topic_key", "mep_id", "platform", "label", "description", "share", "posts", "examples", "text"]
+    return pd.DataFrame(rows, columns=cols)
+
+
+def post_topic_posts(scope=None):
+    """(platform, post_id, mep_id, topic_key) for every Facebook / X post a topic lists (maia-db post_topic_posts)."""
+    rows = []
+    for platform, mep, tp, detail in _topic_files():
+        if platform == "linkedin" or (scope is not None and mep not in scope):
+            continue
+        labels = {x[0] for x in tp}
+        for i, t in enumerate(detail, 1):
+            if t.get("label") in labels:
+                rows += [(platform, pid, mep, f"{mep}-{t.get('topic_id') or f'{platform}-{i}'}") for pid in _ids(t.get("post_ids"))]
+    return pd.DataFrame(rows, columns=["platform", "post_id", "mep_id", "topic_key"]).drop_duplicates(["platform", "post_id"])
+
+
 def linkedin_audience(scope=None):
     rows = []
     for p in people():

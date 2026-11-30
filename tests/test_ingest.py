@@ -63,10 +63,16 @@ def test_database_matches_the_sources(db):
     from maia_ingest.platform_cards import platform_cards   # as many as the dashboard's card file has for him (LinkedIn, X …)
     assert count(db, "SELECT count(*) FROM platform_cards WHERE mep_id = %s", AALTOLA) == len(platform_cards({AALTOLA})) > 0
     assert count(db, "SELECT count(*) FROM platform_posts WHERE mep_id = %s", AALTOLA) > 0
+    # the topics of their own posts, as the dashboard shows them, each with its vector; Facebook / X posts linked to their topic
+    assert count(db, "SELECT count(*) FROM post_topics") == len(S.post_topics({AALTOLA, BUGALHO})) > 0
+    assert count(db, "SELECT count(*) FROM post_topics WHERE embedding IS NULL") == 0
+    assert count(db, "SELECT count(*) FROM post_topic_posts") == len(S.post_topic_posts({AALTOLA, BUGALHO})) > 0
+    assert count(db, "SELECT count(*) FROM api.platform_posts_search WHERE topic_key IS NOT NULL") > 0
 
 
 def test_a_second_run_adds_no_duplicates(db):
-    before = {t: count(db, f"SELECT count(*) FROM {t}") for t in ("comments", "cards", "posts", "themes", "platform_cards")}
+    before = {t: count(db, f"SELECT count(*) FROM {t}") for t in ("comments", "cards", "posts", "themes", "platform_cards",
+                                                                "post_topics", "post_topic_posts")}
     load.run(db, {AALTOLA, BUGALHO}, StubEmbedder())
     assert before == {t: count(db, f"SELECT count(*) FROM {t}") for t in before}
 
