@@ -123,3 +123,171 @@ def test_evidence_needs_its_card():
     stale.loc[stale.index[0], "card_id"] = "m101-evidence1"
     with pytest.raises(load.CheckFailed, match="without their card"):
         load.check({"evidence": stale}, None)
+
+
+# ---------------------------------------------------------------------------------------------------------------- delta load (1 Dec 2026)
+def delta(db, scope=(AALTOLA, BUGALHO), **kw):
+    return load.run(db, set(scope), StubEmbedder(), delta=True, yes_cost=True, **kw)[1]
+
+
+def vectors(db, table, key):
+    with psycopg.connect(db) as conn:
+        return dict(conn.execute(f"SELECT {key}, md5(embedding::text) FROM {table}").fetchall())
+
+
+def changed_reader(monkeypatch, table, change):
+    """The table's reader with a change made to its rows (what a new delivery looks like)."""
+    reader, pk, col = load.TABLES[table]
+    monkeypatch.setitem(load.TABLES, table, (lambda scope=None: change(reader(scope).copy()), pk, col))
+
+
+def test_delta_of_unchanged_data_writes_nothing(db):
+    before = {t: vectors(db, t, k) for t, k in (("cards", "card_id"), ("platform_posts", "platform || post_id"),
+                                                   ("comments", "comment_key"), ("post_topics", "topic_key"))}
+    counts = delta(db)
+    moved = {t: c for t, c in counts.items() if any(c.get(k) for k in ("inserted", "updated", "deleted"))}
+    assert not moved, moved
+    assert before == {t: vectors(db, t, k) for t, k in (("cards", "card_id"), ("platform_posts", "platform || post_id"),
+                                                          ("comments", "comment_key"), ("post_topics", "topic_key"))}
+
+
+def test_delta_writes_only_what_changed(db, monkeypatch):
+    posts = vectors(db, "platform_posts", "post_id")
+
+    def change(d):
+        d = d.reset_index(drop=True)
+        d.loc[0, "text_en"] = str(d.loc[0, "text_en"]) + " (edited)"   # a changed text: a new vector
+        d.loc[1, "comments"] = int(d.loc[1, "comments"] or 0) + 7        # a changed count: the vector stays
+        gone = d.loc[2, "post_id"]                                        # removed from the source
+        new = d.loc[[3]].assign(post_id="delta-test-new", text_en="A brand new post about tobacco excise.")
+        return pd.concat([d.drop(index=2), new], ignore_index=True), gone
+    edited = {}
+
+    def apply(d):
+        out, edited["gone"] = change(d)
+        edited["text"], edited["count"] = out.loc[0, "post_id"], out.loc[1, "post_id"]
+        return out
+    changed_reader(monkeypatch, "platform_posts", apply)
+    dry = load.run(db, {AALTOLA, BUGALHO}, StubEmbedder(), check_only=True, only={"platform_posts"}, delta=True)[1]["platform_posts"]
+    assert vectors(db, "platform_posts", "post_id") == posts, "--check wrote nothing"
+    real = delta(db, only={"platform_posts"})["platform_posts"]
+    assert {k: dry[k] for k in ("inserted", "updated", "text_changed", "deleted")} == \
+        {k: real[k] for k in ("inserted", "updated", "text_changed", "deleted")} == \
+        {"inserted": 1, "updated": 2, "text_changed": 1, "deleted": 1}, real
+    after = vectors(db, "platform_posts", "post_id")
+    assert after[edited["text"]] != posts[edited["text"]] and after[edited["count"]] == posts[edited["count"]]
+    assert edited["gone"] not in after and after["delta-test-new"] is not None
+    assert all(after[k] == v for k, v in posts.items() if k not in (edited["text"], edited["gone"]))   # the rest untouched
+    monkeypatch.undo()
+    delta(db, only={"platform_posts"})   # back to the source as it is
+    assert vectors(db, "platform_posts", "post_id") == posts
+
+
+def test_delta_stops_a_source_that_lost_most_rows(db, monkeypatch):
+    posts = vectors(db, "platform_posts", "post_id")
+    changed_reader(monkeypatch, "platform_posts", lambda d: d.head(max(1, len(d) // 4)))
+    with pytest.raises(load.TooManyDeletes):
+        delta(db, only={"platform_posts"})
+    assert vectors(db, "platform_posts", "post_id") == posts, "nothing written"
+
+
+# ------------------------------------------------------------------------------------- the vector gate and safe writes (4 Dec 2026)
+from maia_ingest import gate  # noqa: E402
+from maia_ingest.embed import CachedOnly, NotInCache  # noqa: E402
+
+
+class ZeroEmbedder:
+    """Vectors of the right size, all zero: what a broken embedder or a bad cache entry looks like."""
+    def embed(self, texts):
+        return [[0.0] * gate.DIMS for _ in texts]
+
+
+def latest_run(db):
+    with psycopg.connect(db) as conn:
+        return conn.execute("SELECT run_id, status, row_counts FROM ingest_runs ORDER BY run_id DESC LIMIT 1").fetchone()
+
+
+def done_build(db):
+    return count(db, "SELECT max(run_id) FROM ingest_runs WHERE status = 'done'")
+
+
+def test_a_delta_without_vectors_is_refused(db):
+    posts = vectors(db, "platform_posts", "post_id")
+    with pytest.raises(load.CheckFailed, match="needs vectors"):
+        load.run(db, {AALTOLA, BUGALHO}, None, delta=True, only={"platform_posts"})
+    assert vectors(db, "platform_posts", "post_id") == posts
+
+
+def test_an_old_gap_is_filled_by_the_next_delta(db):
+    with psycopg.connect(db) as conn:
+        key = conn.execute("SELECT post_id FROM platform_posts ORDER BY post_id LIMIT 1").fetchone()[0]
+        conn.execute("UPDATE platform_posts SET embedding = NULL WHERE post_id = %s", (key,))
+    counts = delta(db, only={"platform_posts"})["platform_posts"]
+    assert counts["gaps_filled"] >= 1
+    assert count(db, "SELECT count(*) FROM platform_posts WHERE embedding IS NULL") == 0
+
+
+def test_the_gate_rolls_back_bad_vectors_and_records_the_failure(db, monkeypatch):
+    posts, build = vectors(db, "platform_posts", "post_id"), done_build(db)
+
+    def edit(d):
+        d = d.reset_index(drop=True)
+        d.loc[0, "text_en"] = str(d.loc[0, "text_en"]) + " (edited for the gate test)"
+        return d
+    changed_reader(monkeypatch, "platform_posts", edit)
+    with pytest.raises(gate.GateFailed, match="all-zero or not unit-length"):
+        load.run(db, {AALTOLA, BUGALHO}, ZeroEmbedder(), delta=True, yes_cost=True, only={"platform_posts"})
+    assert vectors(db, "platform_posts", "post_id") == posts, "the whole change rolled back"
+    run_id, status, counts = latest_run(db)
+    assert status == "failed" and "vector gate" in counts["error"] and done_build(db) == build
+
+
+def test_a_load_without_vectors_is_pending_not_the_build(db):
+    build = done_build(db)
+    load.run(db, {AALTOLA, BUGALHO}, None, only={"post_topics"})
+    _, status, _ = latest_run(db)
+    assert status == "vectors_pending" and done_build(db) == build, "not done: build_info doesn't move"
+    assert count(db, "SELECT count(*) FROM post_topics WHERE embedding IS NULL") > 0
+    counts = delta(db, only={"post_topics"})["post_topics"]   # the next delta fills the gaps and passes the gate
+    assert counts["gaps_filled"] > 0 and count(db, "SELECT count(*) FROM post_topics WHERE embedding IS NULL") == 0
+
+
+def test_the_gate_registry_matches_the_search_views(db):
+    """One list of the searchable records (gate.SEARCHABLE): each maia-be search view reads its vectors from that table, the cards
+    view searches exactly those kinds, and the loader and the vectors tool name the same text columns."""
+    from maia_ingest import vectors as V
+    with psycopg.connect(db) as conn:
+        for table, view in gate.VIEWS.items():
+            sql = conn.execute("SELECT pg_get_viewdef(%s::regclass)", (f"api.{view}",)).fetchone()[0]
+            assert f" {table} " in sql.replace("public.", "").replace("(", " ").replace("\n", " "), (view, table)
+        cards = conn.execute("SELECT pg_get_viewdef('api.cards_search'::regclass)").fetchone()[0]
+    assert set(gate.CARD_KINDS) == {k for k in ("theme", "posts_about", "loved_for", "criticised_for", "evidence", "plenary",
+                                                "summary", "overview", "fact") if f"'{k}'" in cards.split("WHERE", 1)[-1]}
+    assert {t: c for t, (c, _) in gate.SEARCHABLE.items()} == {t: load.TABLES[t][2] for t in gate.SEARCHABLE}
+    assert set(V.TABLES) == set(gate.SEARCHABLE) and all(V.TABLES[t] == gate.SEARCHABLE[t][0] for t in V.TABLES)
+
+
+def test_inside_a_write_vectors_come_only_from_the_cache():
+    class Cache:
+        def __init__(self):
+            self.have = {"known text"}
+        def uncached(self, texts):
+            return [t for t in texts if t not in self.have]
+        def embed(self, texts):
+            return [[1.0] + [0.0] * (gate.DIMS - 1) for _ in texts]
+    inside = CachedOnly(Cache())
+    assert len(inside.embed(["known text"])) == 1
+    with pytest.raises(NotInCache):
+        inside.embed(["known text", "a text the source added after the vectors were made"])
+
+
+def test_stub_and_none_are_refused_on_a_serving_database(db, monkeypatch):
+    from types import SimpleNamespace
+    from maia_ingest import __main__ as cli
+    monkeypatch.setattr(gate, "is_test_database", lambda cur: False)   # as on maia (local) or Cloud SQL
+    with pytest.raises(SystemExit, match="only on a test database"):
+        cli.guard(SimpleNamespace(embed="stub", delta=False), db)
+    with pytest.raises(SystemExit, match="never none"):
+        cli.guard(SimpleNamespace(embed="none", delta=True), db)
+    with pytest.raises(SystemExit, match="already in use"):
+        cli.guard(SimpleNamespace(embed="none", delta=False), db)

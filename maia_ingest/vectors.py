@@ -47,7 +47,8 @@ FEW_MISSING = 2_000_000      # apply: up to this many rows to fill, only their v
 MANY_ROWS = 200_000          # more missing vectors than this in a table: its vector index is dropped and built once at the end
 PRICE_BATCH, PRICE_STANDARD = 0.065, 0.13   # USD per 1M tokens, text-embedding-3-large (Batch API = half)
 # table -> its text column. Every row whose vector is missing is filled; rows are matched to their text by md5(text)
-TABLES = {"cards": "text", "platform_cards": "text", "platform_posts": "text_en", "post_topics": "text", "comments": "text_en"}
+from .gate import SEARCHABLE  # noqa: E402  (one registry of the searchable records, 4 Dec 2026)
+TABLES = {table: text_col for table, (text_col, _) in SEARCHABLE.items()}
 # (a big table's secondary indexes are dropped and rebuilt by apply, from their own definitions)
 
 
@@ -461,6 +462,20 @@ def apply(url, work, cache, say=print, group=25):
             left = conn.execute(f"SELECT count(*) FROM {table} WHERE embedding IS NULL").fetchone()[0]
             say(f"  {table:15} {written:>12,} rows got their vector" + (f"; {left:,} still without one" if left else ""))
         conn.execute("DROP TABLE _vectors")
+        # the gate over every searchable row (missing / wrong size: ~1 s; the norm scan only inside a run's scope, in the loader).
+        # Any gap: a non-zero exit (4 Dec 2026: it printed "N still without one" and ended as a success). None: the runs loaded
+        # without vectors are finished as done, with the gate's counts
+        from . import gate
+        counts = gate.check(conn.cursor(), norm=False)
+        bad = gate.problems(counts)
+        if bad:
+            say("GATE FAILED, the vectors are not complete: " + "; ".join(bad))
+            return False
+        done = conn.execute("UPDATE ingest_runs SET status = 'done', finished_at = clock_timestamp(), "
+                            "row_counts = coalesce(row_counts, '{}'::jsonb) || jsonb_build_object('vector_gate', %s::jsonb) "
+                            "WHERE status = 'vectors_pending'", (json.dumps(counts),)).rowcount
+        say("gate passed: every searchable row has its vector" + (f"; {done} run(s) loaded without vectors are now done" if done else ""))
+        return True
 
 
 def main():
@@ -476,7 +491,8 @@ def main():
     url = os.getenv("DATABASE_URL") or sys.exit("set DATABASE_URL (the database owner's connection)")
     work, cache = Work(run_folder(url)), Cache()
     if a.action == "apply":
-        apply(url, work, cache)
+        if not apply(url, work, cache):
+            sys.exit(1)
         return
     if a.action == "direct":   # the work list is already planned: not scanned again (12M rows)
         todo_n, todo_t = work.count("todo")
@@ -495,7 +511,8 @@ def main():
         if work.count("sent")[0]:
             print("direct: done. Now `run` again: it collects the batches still at OpenAI, then writes every vector into the tables.")
         else:
-            apply(url, work, cache)
+            if not apply(url, work, cache):
+                sys.exit(1)
         return
     todo_n, todo_t = plan(url, work, cache)
     if a.action == "plan":

@@ -239,7 +239,9 @@ def edge_cases(scope=None):
     d["match_terms"] = d["match_terms"].map(lambda s: [x.strip() for x in s.split(";") if x.strip()])
     d["checked_on"] = pd.to_datetime(d["checked_on"], errors="coerce").dt.date
     d["status"] = d["status"].replace("", "active")
-    return d[cols]
+    # only checked notes reach MAIA: it shows them as "written and checked by the team" (5 Dec 2026: notes drafted from the account
+    # audit are status to_check until the team reads them)
+    return d[d["status"] == "active"][cols]
 
 
 def _theme_cards():

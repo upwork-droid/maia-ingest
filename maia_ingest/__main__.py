@@ -5,8 +5,9 @@
   ... --check                                read and check only; nothing is written
   ... --all --batch 50 --embed none          everyone, 50 MEPs per transaction, the texts without vectors (free; for checking)
 Options: --members a,b (mep_ids) or --all (with --batch N: N MEPs per transaction, so memory stays small and a stop halfway keeps
-the batches done); --embed none (no vectors: meaning-search off until they are added), stub (tests, free) or openai
-(text-embedding-3-large, 1,024 dims);
+the batches done); --embed openai (text-embedding-3-large, 1,024 dims; the serving databases), stub (test databases only:
+maia_*test*) or none (no vectors: only into a test database or an empty one, a first load; its run stays vectors_pending until
+`python -m maia_ingest.vectors apply` fills them and the gate passes; never with --delta);
 --only t1,t2: load just these tables, nothing else touched (e.g. --all --only comment_repeats --embed none);
 --run-by / --uploaded-by / --ica-key-owner for the run record (the ingestion service fills them).
 """
@@ -17,6 +18,27 @@ import time
 
 from . import load
 from .embed import embedder
+
+
+def guard(a, url):
+    """What may write without real vectors (4 Dec 2026: --embed none left 370k posts out of every search, and stub writes random
+    vectors anywhere): stub only on a test database; none never with --delta (it writes searchable rows of a serving database),
+    and in a replace load only on a test database or an empty one (a first load, then `vectors apply`)."""
+    import psycopg
+    from .gate import is_test_database
+    with psycopg.connect(url) as conn:
+        cur = conn.cursor()
+        test = is_test_database(cur)
+        name = cur.execute("SELECT current_database()").fetchone()[0]
+        if a.embed == "stub" and not test:
+            sys.exit(f"--embed stub writes test vectors: only on a test database (maia_*test*), not {name!r}")
+        if a.embed in ("none", None) and a.delta:
+            sys.exit("--delta writes searchable rows: --embed openai (or stub on a test database), never none")
+        if a.embed in ("none", None) and not test:
+            done = cur.execute("SELECT count(*) FROM ingest_runs WHERE status = 'done'").fetchone()[0]
+            if done:
+                sys.exit(f"--embed none on {name!r}, a database already in use ({done} finished runs): its rows would go into "
+                         "searches without vectors. Use --embed openai, or load without vectors only into an empty database")
 
 
 def main():
@@ -30,6 +52,10 @@ def main():
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--only", help="comma-separated tables: load just these")
     ap.add_argument("--yes-cost", action="store_true", help="with --embed openai: go on after the cost estimate")
+    ap.add_argument("--delta", action="store_true",
+                    help="write only what changed (new, changed, removed rows); unchanged rows keep their vectors; with --check: "
+                         "compare with the database and print what would change, write nothing")
+    ap.add_argument("--allow-deletes", action="store_true", help="with --delta: allow deleting more than 20%% of a table's rows in the scope")
     ap.add_argument("--run-by", default=os.getenv("USER", ""))
     ap.add_argument("--uploaded-by", default="")
     ap.add_argument("--ica-key-owner", default="")
@@ -38,6 +64,46 @@ def main():
     only = {t.strip() for t in a.only.split(",") if t.strip()} if a.only else None
     if only and only - set(load.TABLES):
         sys.exit(f"--only: no such table {sorted(only - set(load.TABLES))}; the tables: {', '.join(load.TABLES)}")
+    if not a.check and a.embed in ("stub", "none", None):
+        guard(a, os.getenv("DATABASE_URL") or sys.exit("set DATABASE_URL (the maia_ingest user's connection)"))
+    if a.delta:
+        url = os.getenv("DATABASE_URL") or sys.exit("set DATABASE_URL (the maia_ingest user's connection)")
+        if not a.embed and not a.check:
+            sys.exit("--embed openai (from the cache; only new texts are paid for) is required; stub only on a test database")
+        emb = None if a.embed in (None, "none") else embedder(a.embed)
+        info = {"run_by": a.run_by, "uploaded_by": a.uploaded_by, "ica_key_owner": a.ica_key_owner}
+        batches = [scope] if not (a.all and a.batch) else None
+        if batches is None:
+            from .sources import members
+            ids = sorted(int(x) for x in members(None)["mep_id"])
+            batches = [set(ids[i:i + a.batch]) for i in range(0, len(ids), a.batch)]
+        total, started = {}, time.time()
+        for n, part in enumerate(batches, 1):
+            try:
+                run_id, counts, secs = load.run(url, part, emb, info, check_only=a.check, only=only, delta=True,
+                                                allow_deletes=a.allow_deletes, yes_cost=a.yes_cost)
+            except load.CheckFailed as e:
+                sys.exit(f"stopped, nothing written in this batch: {e}")
+            for t, c in counts.items():
+                acc = total.setdefault(t, {})
+                for k, v in c.items():
+                    if isinstance(v, int):
+                        acc[k] = acc.get(k, 0) + v
+                    elif k == "stopped":
+                        acc[k] = v
+            if len(batches) > 1:
+                print(f"batch {n}/{len(batches)}: {secs:.0f} s" + ("" if a.check else f", run {run_id}"), flush=True)
+        print(f"{'table':18} {'inserted':>9} {'updated':>9} {'(text)':>8} {'deleted':>8} {'unchanged':>10} {'vectors':>8} {'new':>7}")
+        for t, c in total.items():
+            if "inserted" in c:
+                print(f"{t:18} {c['inserted']:>9,} {c['updated']:>9,} {c['text_changed']:>8,} {c['deleted']:>8,} {c['unchanged']:>10,} "
+                      f"{c['vectors_needed']:>8,} {c['vectors_new']:>7,}" + (f"   STOP: {c['stopped']}" if c.get("stopped") else ""))
+            else:
+                print(f"{t:18} " + ", ".join(f"{k} {v:,}" for k, v in c.items()))
+        new = sum(c.get("vectors_new", 0) for c in total.values())
+        print(("nothing written (--check)" if a.check else f"written in {(time.time() - started):.0f} s")
+              + (f"; {new:,} texts not in the vector cache (paid on the OpenAI account, ~${new * 120 / 1e6 * 0.13:.2f})" if new else ""))
+        return
     if a.check:
         _, counts, secs = load.run(None, scope, None, check_only=True, only=only)
         for t, n in counts.items():

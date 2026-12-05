@@ -40,6 +40,15 @@ class OpenAIEmbedder:
         self.db.execute("CREATE TABLE IF NOT EXISTS vectors (key TEXT PRIMARY KEY, v BLOB NOT NULL)")
         self.new_tokens = 0
 
+    def uncached(self, texts):
+        """The texts whose vector is not in the cache yet (what an embed() of them would pay for)."""
+        keys = [text_hash(t) for t in texts]
+        have = set()
+        for i in range(0, len(keys), 900):
+            chunk = keys[i:i + 900]
+            have |= {r[0] for r in self.db.execute(f"SELECT key FROM vectors WHERE key IN ({','.join('?' * len(chunk))})", chunk)}
+        return [t for k, t in zip(keys, texts) if k not in have]
+
     def embed(self, texts):
         keys = [text_hash(t) for t in texts]
         have = {}
@@ -61,6 +70,30 @@ class OpenAIEmbedder:
             self.db.commit()
             have.update({k: list(struct.unpack(f"{EMBED_DIMS}e", v)) for k, v in rows})
         return [have[k] for k in keys]
+
+
+class NotInCache(RuntimeError):
+    """A text needed a vector that the cache doesn't hold inside a write transaction: the source changed after the vectors were
+    made (load.run makes them before the transaction opens), so the change stops instead of calling OpenAI with the database
+    transaction open."""
+
+
+class CachedOnly:
+    """The embedder inside a write transaction (4 Dec 2026): vectors only from the cache, filled just before the transaction
+    opened. Before, OpenAI was called with the transaction open, holding it for as long as OpenAI took."""
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    def uncached(self, texts):
+        return self.inner.uncached(texts)
+
+    def embed(self, texts):
+        missing = self.inner.uncached(texts)
+        if missing:
+            raise NotInCache(f"{len(missing):,} texts have no vector in the cache inside the write: the source changed after the "
+                             "vectors were made; run again")
+        return self.inner.embed(texts)
 
 
 def vector_literal(v):
