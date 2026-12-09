@@ -35,5 +35,6 @@ comment collection, and every platform with post deliveries (X, Facebook) from E
 one entry there; maia-be's `country/eu.json` (`own_post_platforms`) says which platforms MAIA holds post texts for, and maia-be
 checks at startup that maia-db holds the same ones (`/api/health` → `own_posts`). Posts that are only links, mentions or emoji are
 left out (they count on the dashboard, but have nothing to search). After a delivery, `add_posts.py` prints the load for the MEPs
-that changed: `--members … --only posts,platform_stats,weekly_activity,cards,platform_cards,platform_posts --embed none`, then
-`python -m maia_ingest.vectors plan` (texts already embedded come from the cache, free).
+that changed as a delta: `--members … --only posts,platform_stats,weekly_activity,cards,platform_cards,platform_posts --delta
+--embed openai` (`--check` first; texts already embedded come from the cache, free), then `maia-db/update_cloud.sh`. `--embed none` is
+refused on a database in use (it made rows searchable without vectors); every write ends with the vector gate (`maia_ingest/gate.py`).
