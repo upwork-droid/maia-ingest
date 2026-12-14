@@ -1,5 +1,9 @@
 """Readers: one per table, from EU_TPD_dashboard's finished outputs to that table's rows (a DataFrame with exactly the
-table's columns), for all MEPs (scope None) or a set of mep_ids. Everything links on mep_id."""
+table's columns), for all MEPs (scope None) or a set of mep_ids. Everything links on mep_id.
+
+MEPs only, in every reader (_scope, 10 Dec 2026): the dashboard's files hold the Commissioners too (ids 990001 on: their posts
+since 9 Dec, their comments, themes and cards since 10 Dec), and MAIA leaves them out until it takes them. A reader keeps the rows
+of the MEPs in meps.csv (the members table) and of none else, with --all and with --members alike."""
 import ast
 import glob
 import hashlib
@@ -14,8 +18,14 @@ from .config import (CLUSTERING, COUNTRY, DASHBOARD_OUT, HOSTING_DATA, PLATFORMS
                      SOURCE, TAGS, TOBACCO, country_codes)
 
 
+def _scope(scope):
+    """The mep_ids a reader keeps: the MEPs (meps.csv), or those of them in scope. Never a Commissioner (see the docstring)."""
+    meps = mep_ids()
+    return meps if scope is None else meps & {int(m) for m in scope}
+
+
 def _in(scope, ids):
-    return ids.isin(scope) if scope is not None else pd.Series(True, index=ids.index)
+    return ids.isin(_scope(scope))
 
 
 def _int(v):
@@ -42,6 +52,12 @@ def meps_csv():
     d = pd.read_csv(HOSTING_DATA / "meps.csv", **READ)
     d["mep"] = d["mep_id"].map(_int)
     return d
+
+
+@lru_cache(maxsize=1)
+def mep_ids():
+    """Every MEP's mep_id (meps.csv: the members table's rows)."""
+    return frozenset(int(m) for m in meps_csv()["mep"].dropna())
 
 
 @lru_cache(maxsize=1)
@@ -290,7 +306,7 @@ def cards(scope=None):
     rows = []
     for cid, doc, m in card_records():
         mep = _int(m.get("mep_id"))
-        if scope is not None and mep not in scope:
+        if mep not in _scope(scope):
             continue
         platform = str(m.get("platform", "")).lower() or None
         rows.append({"card_id": cid, "mep_id": mep, "kind": KINDS.get(m.get("category"), m.get("category")), "platform": platform,
@@ -400,7 +416,7 @@ def post_topic_posts(scope=None):
     """(platform, post_id, mep_id, topic_key) for every Facebook / X post a topic lists (maia-db post_topic_posts)."""
     rows = []
     for platform, mep, tp, detail in _topic_files():
-        if platform == "linkedin" or (scope is not None and mep not in scope):
+        if platform == "linkedin" or mep not in _scope(scope):
             continue
         labels = {x[0] for x in tp}
         for i, t in enumerate(detail, 1):
@@ -413,7 +429,7 @@ def linkedin_audience(scope=None):
     rows = []
     for p in people():
         la, mep = p.get("la"), _int(p.get("mep"))
-        if not la or (scope is not None and mep not in scope):
+        if not la or mep not in _scope(scope):
             continue
         keep = {k: la.get(k) for k in ("n", "r", "c", "pe", "og", "sg", "in", "org", "top", "cmt", "inf", "meps", "tob", "lim")}
         rows.append({"mep_id": mep, "account": p.get("liu"), "summary": json.dumps(keep, ensure_ascii=False)})
@@ -443,7 +459,7 @@ def _tags(platform, keys):
 def comments(scope=None):
     """Every kept comment (analysis_eligible) of the MEPs in scope, with its theme and its tags. Never commenter names."""
     slugs = slug_of()
-    meps = sorted(scope) if scope is not None else sorted(slugs)
+    meps = sorted(_scope(scope))
     frames = []
     for mep in meps:
         path = CLUSTERING / "members" / f"{slugs.get(mep)}_comments.csv"
@@ -531,8 +547,7 @@ def comment_repeats(scope=None, kept_comments=None):
     frames = []
     for platform in REPEAT_COLUMNS:
         rows = _repeat_rows(platform)
-        if scope is not None:
-            rows = rows[rows["mep_id"].isin(scope)]
+        rows = rows[rows["mep_id"].isin(_scope(scope))]
         keys = [link.get((m, platform, k)) for m, k in zip(rows["mep_id"], rows["key"])]
         rows = rows.assign(comment_key=keys)
         frames.append(rows[rows["comment_key"].notna()])
