@@ -131,7 +131,8 @@ def main():
             part = set(ids[i:i + a.batch])
             run_id, counts, secs = load.run(url, part, emb, info, only=only)
             for t, n in counts.items():
-                total[t] = total.get(t, 0) + n
+                if isinstance(n, int):   # the vector gate's details are per batch, not summed
+                    total[t] = total.get(t, 0) + n
             print(f"batch {i // a.batch + 1}/{-(-len(ids) // a.batch)}: {len(part)} MEPs, {counts.get('comments', 0):,} comments, "
                   f"run {run_id}, {secs:.0f} s", flush=True)
         gone = load.prune(url, set(ids)) if not only else 0
@@ -140,8 +141,8 @@ def main():
         print(f"all {len(ids)} MEPs loaded in {(time.time() - started) / 60:.0f} min" + (f"; {gone} no longer listed removed" if gone else ""))
         return
     run_id, counts, secs = load.run(url, scope, emb, info, only=only)
-    for t, n in counts.items():
-        print(f"{t:18} {n:>10,}")
+    for t, n in counts.items():   # a count, or a table's details (the vector gate, a delta's written/of): printed as they are
+        print(f"{t:18} {n:>10,}" if isinstance(n, int) else f"{t:18} {n}")
     print(f"run {run_id} done in {secs:.0f} s")
 
 

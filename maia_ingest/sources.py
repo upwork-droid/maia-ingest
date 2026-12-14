@@ -9,6 +9,7 @@ import glob
 import hashlib
 import json
 import re
+from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 
@@ -202,14 +203,32 @@ def weekly_activity(scope=None):
                          "reactions": d["reactions"].map(_int).fillna(0).astype(int)})
 
 
+DATE_FORMS = (("%Y-%m-%d", 10, "day"), ("%Y-%m", 7, "month"), ("%Y", 4, "year"))
+
+
+def dated(value):
+    """A record's date as the source gives it ('2024-10-15', '2024-09', '2026') -> (the first day it covers, 'day' | 'month' |
+    'year'); unreadable -> (None, None). A month or a year was loaded undated until 14 Dec 2026 (45 of the EU's 430 evidence
+    records, 11 of the UK's 259): stored as its first day, the API prints it at its precision (db migration evidence_date_precision)."""
+    v = str(value or "").strip()
+    for fmt, length, precision in DATE_FORMS:
+        if len(v) >= length:
+            try:
+                return datetime.strptime(v[:length], fmt).date(), precision
+            except ValueError:
+                pass
+    return None, None
+
+
 def evidence(scope=None):
     d = pd.read_csv(HOSTING_DATA / "evidence.csv", **READ)
     d["mep"] = d["mep_id"].map(_int)
     d = d[_in(scope, d["mep"])]
+    when = [dated(v) for v in d["date"]]
     return pd.DataFrame({"evidence_id": d["id"], "mep_id": d["mep"], "kind": d["category"].replace("", "evidence"),
                          "side": d["side"].str.replace("-aligned", "", regex=False).str.replace("tobacco-", "", regex=False),
                          "strength": d["strength"], "evidence_type": d["evidence_type"],
-                         "happened_on": pd.to_datetime(d["date"], errors="coerce").dt.date, "document": d["document"],
+                         "happened_on": [w[0] for w in when], "date_precision": [w[1] for w in when], "document": d["document"],
                          "source_url": d["source_url"], "seat_category": d["seat_category"], "card_id": d["id"]})
 
 

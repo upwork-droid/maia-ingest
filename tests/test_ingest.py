@@ -291,3 +291,18 @@ def test_stub_and_none_are_refused_on_a_serving_database(db, monkeypatch):
         cli.guard(SimpleNamespace(embed="none", delta=True), db)
     with pytest.raises(SystemExit, match="already in use"):
         cli.guard(SimpleNamespace(embed="none", delta=False), db)
+
+
+def test_evidence_dated_by_month_or_year_keeps_its_date():
+    """A month or a year is a date too (14 Dec 2026: such records were loaded undated and dropped out of period questions)."""
+    from datetime import date
+    assert S.dated("2024-10-15") == (date(2024, 10, 15), "day")
+    assert S.dated("2024-09") == (date(2024, 9, 1), "month")
+    assert S.dated("2026") == (date(2026, 1, 1), "year")
+    assert S.dated("") == (None, None) and S.dated("soon") == (None, None)
+    ev = S.evidence(None)
+    given = ev["evidence_id"].map(dict(zip(pd.read_csv(S.HOSTING_DATA / "evidence.csv", dtype=str, keep_default_na=False)["id"],
+                                           pd.read_csv(S.HOSTING_DATA / "evidence.csv", dtype=str, keep_default_na=False)["date"])))
+    undated = ev[ev["happened_on"].isna() & (given != "")]
+    assert undated.empty, f"evidence with a date in the source loaded undated: {undated['evidence_id'].tolist()[:5]}"
+    assert set(ev["date_precision"].dropna()) <= {"day", "month", "year"}
