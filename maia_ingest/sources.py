@@ -475,6 +475,36 @@ def _tags(platform, keys):
     return found
 
 
+ROUNDED = re.compile(r"\d(\.\d+)?E\+\d+")   # a long number as a spreadsheet saves it: 919882914418360 -> 9.19883E+14
+
+
+def whole_post_ids(rows, when, own_posts=None):
+    """rows' post_id with the ids a spreadsheet rounded made whole again (28 Dec 2026: 22 reels of one Facebook file, 1,368
+    comments that no post could find). The number is taken from the MEP's own posts (a post's id, or the number in its link: the
+    comments carry either), and only where one single post has both the rounded number and the comment's post time (`when`: that
+    column). An id that fits none or several stays as it is, and is reported."""
+    ids = rows["post_id"].fillna("")
+    bad = ids.str.fullmatch(ROUNDED.pattern)
+    if not bad.any():
+        return rows["post_id"]
+    posts_ = posts(set(rows.loc[bad, "mep_id"])) if own_posts is None else own_posts
+    numbers = {}
+    for m, p, pid, url, at in zip(posts_["mep_id"], posts_["platform"], posts_["post_id"], posts_["url"], posts_["posted_at"]):
+        for n in {str(pid), *re.findall(r"/(?:reels?|videos)/(?:[^/?]+/)?(\d+)", str(url))}:
+            if n.isdigit():
+                numbers.setdefault((m, p, float(f"{int(n):.5E}"), at), set()).add(n)
+    out, lost = rows["post_id"].copy(), set()
+    for i in rows.index[bad]:
+        fits = numbers.get((rows.at[i, "mep_id"], rows.at[i, "platform"], float(ids[i]), rows.at[i, when]), set())
+        if len(fits) == 1:
+            out[i] = next(iter(fits))
+        else:
+            lost.add((rows.at[i, "mep_id"], rows.at[i, "platform"], ids[i]))
+    if lost:
+        print(f"  {len(lost)} rounded post ids fit no single post and stay as they are: {sorted(lost)[:5]}")
+    return out
+
+
 def comments(scope=None):
     """Every kept comment (analysis_eligible) of the MEPs in scope, with its theme and its tags. Never commenter names."""
     slugs = slug_of()
@@ -500,6 +530,7 @@ def comments(scope=None):
         columns=["comment_key", "mep_id", "platform", "post_id", "posted_at", "commented_at", "likes", "repeat_copies",
                  "theme_key", "text_en", "text_original"])
     out = out.drop_duplicates(["mep_id", "platform", "comment_key"])   # the same text twice under one MEP: one row
+    out["post_id"] = whole_post_ids(out, "posted_at")
     for platform, part in out.groupby("platform", sort=False):
         tags = _tags(platform, set(part["comment_key"]))
         out.loc[part.index, "kind"] = [tags.get(k, ("", ""))[0] or None for k in part["comment_key"]]
@@ -571,4 +602,5 @@ def comment_repeats(scope=None, kept_comments=None):
         rows = rows.assign(comment_key=keys)
         frames.append(rows[rows["comment_key"].notna()])
     out = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+    out["post_id"] = whole_post_ids(out, "commented_at")   # (Facebook's only date is the post's)
     return out[["comment_key", "mep_id", "platform", "text_en", "commented_at", "post_id", "post_url"]].reset_index(drop=True)

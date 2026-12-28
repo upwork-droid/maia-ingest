@@ -306,3 +306,18 @@ def test_evidence_dated_by_month_or_year_keeps_its_date():
     undated = ev[ev["happened_on"].isna() & (given != "")]
     assert undated.empty, f"evidence with a date in the source loaded undated: {undated['evidence_id'].tolist()[:5]}"
     assert set(ev["date_precision"].dropna()) <= {"day", "month", "year"}
+
+
+def test_a_post_id_rounded_by_a_spreadsheet_is_made_whole_from_the_meps_own_posts():
+    at, later = pd.Timestamp("2026-01-05T10:00:00Z"), pd.Timestamp("2026-01-06T10:00:00Z")
+    link = "https://www.facebook.com/reel/%s/"
+    own = pd.DataFrame([(1, "facebook", "1261284755812579", link % "896931706102379", at),
+                        (1, "facebook", "1261284755812580", link % "777000100000001", at),   # two posts, one rounded number
+                        (1, "facebook", "1261284755812581", link % "777000200000002", at)],
+                       columns=["mep_id", "platform", "post_id", "url", "posted_at"])
+    ids = ["8.96932E+14", "8.96932E+14", "7.77E+14", "896931706102379", None, "8.96932E+14"]
+    rows = pd.DataFrame({"mep_id": [1, 1, 1, 1, 1, 2], "platform": "facebook", "post_id": ids,
+                         "posted_at": [at, later, at, at, at, at]})
+    got = [None if pd.isna(v) else v for v in S.whole_post_ids(rows, "posted_at", own)]
+    # made whole; another time; two fit; already whole; none; another MEP
+    assert got == ["896931706102379", "8.96932E+14", "7.77E+14", "896931706102379", None, "8.96932E+14"]
