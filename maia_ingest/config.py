@@ -13,6 +13,7 @@ TOBACCO = SOURCE / "3_tobacco_ties"
 HOSTING_DATA = SOURCE / "hosting" / "data"
 DASHBOARD_OUT = SOURCE / "2_dashboard" / "output"
 COUNTRY = SOURCE / "country_context"
+COMMISSIONERS = SOURCE / "2_dashboard" / "data" / "commissioners.csv"   # the College (ids 990001 on)
 
 # platforms are rows, read from here: a new platform is one more entry (and its loader in the comment analysis)
 PLATFORMS = ["facebook", "instagram", "x", "linkedin", "tiktok", "youtube"]

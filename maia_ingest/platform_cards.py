@@ -6,21 +6,22 @@ import json
 import pandas as pd
 
 from .config import SOURCE
-from .sources import _int
+from .sources import _int, _scope
 
-JSONL = SOURCE / "2_dashboard" / "output" / "chroma" / "platform_cards.jsonl"
+CHROMA = SOURCE / "2_dashboard" / "output" / "chroma"
+JSONL = (CHROMA / "platform_cards.jsonl", CHROMA / "commissioner_platform_cards.jsonl")   # the MEPs', the Commissioners'
 # who the card is about is in the columns (mep_id) and in the member's row; the rest of the metadata is kept in meta
 IDENTITY = ("mep_id", "name_en", "political_group", "national_party", "member_state", "platform", "category")
 
 
 def platform_cards(scope=None):
-    rows = []
-    with open(JSONL, encoding="utf-8") as fh:
-        for line in fh:
+    rows, keep = [], _scope(scope)
+    for path in JSONL:
+        for line in path.open(encoding="utf-8") if path.exists() else []:
             r = json.loads(line)
             md = r["metadata"]
             mep = _int(md.get("mep_id"))
-            if mep is None or (scope is not None and mep not in scope):
+            if mep not in keep:
                 continue
             rows.append({"card_id": r["id"], "mep_id": mep, "platform": md["platform"], "kind": md["category"], "text": r["document"],
                          "meta": json.dumps({k: v for k, v in md.items() if k not in IDENTITY}, ensure_ascii=False)})

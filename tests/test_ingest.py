@@ -321,3 +321,34 @@ def test_a_post_id_rounded_by_a_spreadsheet_is_made_whole_from_the_meps_own_post
     got = [None if pd.isna(v) else v for v in S.whole_post_ids(rows, "posted_at", own)]
     # made whole; another time; two fit; already whole; none; another MEP
     assert got == ["896931706102379", "8.96932E+14", "7.77E+14", "896931706102379", None, "8.96932E+14"]
+
+
+def test_commissioners_are_their_own_role_and_never_change_the_meps():
+    """29 Dec 2026: the Commissioners load beside the MEPs, told apart by role and id, on their own period; an MEP's rows are the same."""
+    college = set(S.commissioner_ids())
+    assert college and not college & set(S.mep_ids()) and min(college) >= 990001
+    m = S.members(None)
+    assert set(m.loc[m["role"] == "commissioner", "mep_id"]) == college and set(m.loc[m["role"] == "mep", "mep_id"]) == set(S.mep_ids())
+    assert m.loc[m["role"] == "commissioner", ["name", "member_id", "member_state", "ep_group", "leadership_post"]].notna().all().all()
+    ours = set(sorted(college)[:3])
+    for reader in (S.member_accounts, S.platform_stats, S.weekly_activity, S.posts, S.themes, S.cards, S.post_topics):
+        rows = reader(ours)
+        assert len(rows) and set(rows["mep_id"]) <= ours, reader.__name__
+    for reader in (S.evidence, S.votes, S.committees, S.screened):   # what only an MEP has
+        assert not len(reader(ours)), reader.__name__
+    start, end = S.commissioners()[1]["start"], S.commissioners()[1]["end"]
+    days = S.posts(ours)["posted_at"].dt.strftime("%Y-%m-%d")
+    assert days.min() >= start and days.max() <= end
+
+
+def test_a_stale_commissioner_export_stops_the_load(tmp_path, monkeypatch):
+    listed = tmp_path / "commissioners.csv"
+    listed.write_text("mep_id,name\n990999,Erika Muster\n", encoding="utf-8")
+    monkeypatch.setattr(S, "COMMISSIONERS", listed)
+    S.commissioners.cache_clear()
+    try:
+        with pytest.raises(RuntimeError, match="export_commissioners"):
+            S.commissioners()
+    finally:
+        monkeypatch.undo()
+        S.commissioners.cache_clear()

@@ -1,28 +1,29 @@
 """Readers: one per table, from EU_TPD_dashboard's finished outputs to that table's rows (a DataFrame with exactly the
 table's columns), for all MEPs (scope None) or a set of mep_ids. Everything links on mep_id.
 
-MEPs only, in every reader (_scope, 10 Dec 2026): the dashboard's files hold the Commissioners too (ids 990001 on: their posts
-since 9 Dec, their comments, themes and cards since 10 Dec), and MAIA leaves them out until it takes them. A reader keeps the rows
-of the MEPs in meps.csv (the members table) and of none else, with --all and with --members alike."""
+The MEPs and, since 29 Dec 2026, the Commissioners (ids 990001 on), in every reader (_scope): the people of meps.csv and of
+commissioners.csv (the members table, which says each one's role), and none else, with --all and with --members alike. MAIA never
+mixes the two: maia-db's views show one role at a time (027). The Commissioners' facts are the dashboard's own export
+(2_dashboard/export_commissioners.py), and their posts have their own period."""
 import ast
 import glob
 import hashlib
 import json
 import re
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
 
 import pandas as pd
 
-from .config import (CLUSTERING, COUNTRY, DASHBOARD_OUT, HOSTING_DATA, PLATFORMS, POST_FILES, PREPROCESSED, READ, SOCIAL,
+from .config import (CLUSTERING, COMMISSIONERS, COUNTRY, DASHBOARD_OUT, HOSTING_DATA, PLATFORMS, POST_FILES, PREPROCESSED, READ, SOCIAL,
                      SOURCE, TAGS, TOBACCO, country_codes)
 
 
 def _scope(scope):
-    """The mep_ids a reader keeps: the MEPs (meps.csv), or those of them in scope. Never a Commissioner (see the docstring)."""
-    meps = mep_ids()
-    return meps if scope is None else meps & {int(m) for m in scope}
+    """The ids a reader keeps: the MEPs and the Commissioners, or those of them in scope."""
+    known = mep_ids() | commissioner_ids()
+    return known if scope is None else known & {int(m) for m in scope}
 
 
 def _in(scope, ids):
@@ -62,6 +63,26 @@ def mep_ids():
 
 
 @lru_cache(maxsize=1)
+def commissioners():
+    """The Commissioners' records and their period, as the dashboard exports them: ({id: record}, period). The list
+    (commissioners.csv) and the export must name the same people: a stale export stops the load."""
+    if not COMMISSIONERS.exists():
+        return {}, {}
+    listed = {int(i) for i in pd.read_csv(COMMISSIONERS, **READ)["mep_id"]}
+    path = DASHBOARD_OUT / "chroma" / "commissioners.json"
+    d = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {"people": [], "period": {}}
+    out = {int(p["mep"]): p for p in d["people"]}
+    if set(out) != listed:
+        raise RuntimeError(f"{path.name} does not hold the Commissioners of {COMMISSIONERS.name} (off by {sorted(set(out) ^ listed)[:5]}): "
+                           "run 2_dashboard/export_commissioners.py, then load again")
+    return out, d["period"]
+
+
+def commissioner_ids():
+    return frozenset(commissioners()[0])
+
+
+@lru_cache(maxsize=1)
 def slug_of():
     """mep_id -> the comment analysis' member_id (e.g. dainius-zalimas-256807)."""
     ids = pd.read_csv(PREPROCESSED / "member_index_normalised_processed.csv", usecols=["member_id"], **READ)["member_id"]
@@ -78,8 +99,9 @@ def position_of():
 @lru_cache(maxsize=1)
 def card_records():
     out = []
-    with open(DASHBOARD_OUT / "chroma" / "member_cards.jsonl", encoding="utf-8") as fh:
-        for line in fh:
+    for name in ("member_cards.jsonl", "commissioner_cards.jsonl"):
+        path = DASHBOARD_OUT / "chroma" / name
+        for line in path.open(encoding="utf-8") if path.exists() or name == "member_cards.jsonl" else []:
             r = json.loads(line)
             meta = r["metadata"] if isinstance(r["metadata"], dict) else ast.literal_eval(r["metadata"])
             out.append((r["id"], r["document"], meta))
@@ -90,7 +112,7 @@ def card_records():
 def people():
     p = json.load(open(DASHBOARD_OUT / "people.json", encoding="utf-8"))
     items = p.get("people", []) if isinstance(p, dict) else p
-    return [x for x in items if isinstance(x, dict) and _int(x.get("mep"))]
+    return [x for x in items if isinstance(x, dict) and _int(x.get("mep"))] + list(commissioners()[0].values())
 
 
 # ---------------------------------------------------------------------------------------------------------------------------
@@ -105,23 +127,43 @@ def member_states(scope=None):
     return pd.DataFrame(rows)
 
 
+NOT_SEARCHED = "Not searched, nothing on file"   # the dashboard's category for someone whose tobacco ties were never searched
+
+
 def members(scope=None):
     d = meps_csv()
     d = d[_in(scope, d["mep"])]
     codes = country_codes()
     slugs = slug_of()
-    return pd.DataFrame({
-        "mep_id": d["mep"], "member_id": d["mep"].map(slugs), "name": d["name"],
+    meps = pd.DataFrame({
+        "mep_id": d["mep"], "role": "mep", "member_id": d["mep"].map(slugs), "name": d["name"],
         "member_state": d["member_state"].map(codes), "national_party": d["national_party"], "ep_group": d["political_group"],
         "leadership_post": d["leadership_post"].replace("", None), "leadership_level": d["leadership_level"].replace("", None),
         "age": d["age"].map(_int), "gender": d["gender"].replace("", None),
         "bio_summary": d["summary"].where(d["summary"] != "", d["background"]).replace("", None),
         "tobacco_category": d["tobacco_category"].replace("", None), "photo_url": None})
+    # a Commissioner: ep_group holds their European party (EPP, S&D …: they sit in no EP group), leadership_post what they are in
+    # the Commission ("Commissioner, Health and Animal Welfare")
+    rows = [{"mep_id": i, "role": "commissioner", "member_id": slugs.get(i), "name": p["n"], "member_state": codes.get(p["ms"]),
+             "national_party": p.get("np") or None, "ep_group": p.get("ep") or None,
+             "leadership_post": p["pf"] if p.get("role") == "President" else "; ".join(p["br"]["posts"]),
+             "leadership_level": p["br"]["level"], "age": _int(p.get("age")), "gender": (p.get("gender") or "").capitalize() or None,
+             "bio_summary": " ".join(x for x in (p["br"].get("career"), f"Education: {p['br']['edu']}." if p["br"].get("edu") else "",
+                                                 f"Earlier posts: {'; '.join(p['br']['past'])}." if p["br"].get("past") else "",
+                                                 f"Responsible for: {p['tob']}." if p.get("tob") else "") if x) or None,
+             "tobacco_category": NOT_SEARCHED, "photo_url": None}
+            for i, p in commissioners()[0].items() if i in _scope(scope)]
+    if not rows:
+        return meps
+    return pd.concat([meps, pd.DataFrame(rows, columns=meps.columns)], ignore_index=True) if len(meps) else pd.DataFrame(rows, columns=meps.columns)
 
 
 def member_accounts(scope=None):
     sheet = pd.read_csv(SOCIAL / "All_MEPs" / "EU_Parliament_all_MEPs_enriched.csv", **READ)
     sheet["mep"] = sheet["mep_id"].map(_int)
+    if COMMISSIONERS.exists():
+        college = pd.read_csv(COMMISSIONERS, **READ)
+        sheet = pd.concat([sheet, college.assign(mep=college["mep_id"].map(_int))], ignore_index=True).fillna("")
     sheet = sheet[_in(scope, sheet["mep"])]
     added_file = SOCIAL / "added" / "accounts.csv"
     added = set()
@@ -138,6 +180,11 @@ def member_accounts(scope=None):
     return pd.DataFrame(rows, columns=["mep_id", "platform", "url", "rank", "added"]).drop_duplicates(["mep_id", "platform", "url"])
 
 
+# a dashboard record's keys, in the build's platform order (2_dashboard/build_map.py PLAT): platform, its counts, its weeks
+DASHBOARD_KEYS = (("facebook", "fb", "f"), ("instagram", "ig", "i"), ("youtube", "yt", "y"), ("x", "x", "x"), ("linkedin", "li", "l"),
+                  ("tiktok", "tt", "t"))
+
+
 def platform_stats(scope=None):
     d = meps_csv()
     d = d[_in(scope, d["mep"])]
@@ -148,6 +195,13 @@ def platform_stats(scope=None):
                                              ("last_3_months", "_period_2", None)):
                 rows.append({"mep_id": r["mep"], "platform": p, "period": period, "followers": _int(followers),
                              "posts": _int(r.get(f"{p}_posts{suffix}")), "reactions": _int(r.get(f"{p}_reactions{suffix}"))})
+    for i, c in commissioners()[0].items():
+        if i in _scope(scope):
+            for n, (p, short, _) in enumerate(DASHBOARD_KEYS):   # pw / rw: [first, last three months], one number per platform
+                for period, posts_, reactions in (("all", c[f"{short}p"], c[f"{short}r"]), ("first_3_months", c["pw"][0][n], c["rw"][0][n]),
+                                                  ("last_3_months", c["pw"][1][n], c["rw"][1][n])):
+                    rows.append({"mep_id": i, "platform": p, "period": period, "followers": None, "posts": _int(posts_),
+                                 "reactions": _int(reactions)})
     return pd.DataFrame(rows)
 
 
@@ -188,7 +242,7 @@ def posts(scope=None, accounts=None):
                                     "url": d["post_url"], "reactions": d["reactions_total"].map(_int),
                                     "comments": d["comments_total"].map(_int) if "comments_total" in d else None}))
     out = pd.concat(frames, ignore_index=True)
-    out = out[out["mep_id"].notna() & (out["post_id"] != "") & _in_dashboard_period(out["posted_at"])]
+    out = out[out["mep_id"].notna() & (out["post_id"] != "") & _in_dashboard_period(out["posted_at"], out["mep_id"])]
     out["mep_id"] = out["mep_id"].astype(int)
     out = out[_in(scope, out["mep_id"])]
     return out.drop_duplicates(["platform", "post_id"])
@@ -198,9 +252,15 @@ def weekly_activity(scope=None):
     d = pd.read_csv(HOSTING_DATA / "weekly_activity.csv", **READ)
     d["mep"] = d["member_id"].map(position_of())
     d = d[d["mep"].notna() & _in(scope, d["mep"])]
-    return pd.DataFrame({"mep_id": d["mep"].astype(int), "platform": d["platform"].str.lower(), "week_start": d["week_start"],
+    meps = pd.DataFrame({"mep_id": d["mep"].astype(int), "platform": d["platform"].str.lower(), "week_start": d["week_start"],
                          "posts": d["posts"].map(_int).fillna(0).astype(int),
                          "reactions": d["reactions"].map(_int).fillna(0).astype(int)})
+    people_, period = commissioners()   # their own weeks, from their period's first day
+    rows = [{"mep_id": i, "platform": p, "week_start": (date.fromisoformat(period["start"]) + timedelta(days=7 * n)).isoformat(),
+             "posts": int(a or 0), "reactions": int(b or 0)}
+            for i, c in people_.items() if i in _scope(scope) for p, _, w in DASHBOARD_KEYS
+            for n, (a, b) in enumerate(zip(c[f"w{w}p"], c[f"w{w}r"])) if a or b]
+    return pd.concat([meps, pd.DataFrame(rows, columns=meps.columns)], ignore_index=True) if rows else meps
 
 
 DATE_FORMS = (("%Y-%m-%d", 10, "day"), ("%Y-%m", 7, "month"), ("%Y", 4, "year"))
@@ -348,20 +408,26 @@ def _own_post_platforms():
 _OWN = _own_post_platforms()
 
 
-def _in_dashboard_period(posted):
+def _in_dashboard_period(posted, mep):
     """The dashboard's period (EU_TPD_dashboard 2_dashboard/config.json, own_post_platforms.period): MAIA holds only the posts the
     dashboard counts, so it never quotes or counts a post the dashboard leaves out."""
     start, end = _OWN.period(SOURCE)
     day = posted.dt.strftime("%Y-%m-%d")
-    return day.notna() & (day >= start) & ((day <= end) if end else True)
-OWN_POSTS = {"linkedin": (SOCIAL / "LI_translated_comments" / "linkedin_posts_translated.csv", "comments"),
-             **{p: (Path(_OWN.merged_path(p)), "comments_total") for p in _OWN.PLATFORMS}}
+    theirs = commissioners()[1]   # (the Commissioners' own period: their first collected post to their last)
+    ours = mep.isin(commissioner_ids())
+    return day.notna() & ((~ours & (day >= start) & ((day <= end) if end else True))
+                          | (ours & (day >= theirs.get("start", "")) & (day <= theirs.get("end", ""))))
+
+
+OWN_POSTS = [("linkedin", SOCIAL / "LI_translated_comments" / "linkedin_posts_translated.csv", "comments"),
+             ("linkedin", SOCIAL / "LI_translated_comments" / "commissioner_posts_translated.csv", "comments"),
+             *((p, Path(_OWN.merged_path(p)), "comments_total") for p in _OWN.PLATFORMS)]
 
 
 def platform_posts(scope=None):
     """Every own post with words to read (a post that is only links, mentions or emoji counts on the dashboard, but has no text)."""
     frames = []
-    for platform, (path, comments) in OWN_POSTS.items():
+    for platform, path, comments in OWN_POSTS:
         if not path.exists():
             continue
         d = pd.read_csv(path, **READ)
@@ -374,7 +440,7 @@ def platform_posts(scope=None):
     cols = ["mep_id", "platform", "post_id", "posted_at", "url", "text_en", "text_original", "comments"]
     out = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=cols)
     if len(out):
-        out = out[_in_dashboard_period(out["posted_at"])]
+        out = out[_in_dashboard_period(out["posted_at"], out["mep_id"])]
     return out.drop_duplicates(["platform", "post_id"])
 
 
@@ -424,7 +490,7 @@ def post_topics(scope=None):
                 "description": description or None, "share": share, "posts": _int(posts),
                 "examples": json.dumps((ex or [])[:3], ensure_ascii=False),
                 # the card style (who · group · party · state | kind | what): the vector matches a question by the MEP as by the topic
-                "text": f"{m['name']} · {m['ep_group']} · {m['national_party']} · {state.get(m['member_state'], m['member_state'])} | own post topic | "
+                "text": f"{m['name']} · {'European Commission' if m['role'] == 'commissioner' else m['ep_group']} · {m['national_party']} · {state.get(m['member_state'], m['member_state'])} | own post topic | "
                         f"What they post about on {PLATFORM_NAMES.get(platform, platform)}: {label} ({share:g}% of their posts with "
                         f"text, {_int(posts)} posts). {description or ''}".strip()})
     cols = ["topic_key", "mep_id", "platform", "label", "description", "share", "posts", "examples", "text"]
